@@ -1,0 +1,129 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+
+name: Dependency bundle smoke test
+
+on:
+  workflow_call:
+    inputs:
+      python-versions:
+        description: JSON array of Python versions that must load the bundle.
+        required: true
+        type: string
+      bundle-path:
+        description: Glob matching the single dependency bundle zip produced by the build.
+        required: true
+        type: string
+      build-command:
+        description: Command that builds the real installer dependency bundle.
+        default: python scripts/deps_bundle.py
+        type: string
+      build-python-version:
+        description: Python version used by the installer build host.
+        default: "3.13"
+        type: string
+      oses:
+        description: JSON array of GitHub runner images.
+        default: '["ubuntu-24.04", "windows-latest", "macos-latest"]'
+        type: string
+      import-modules:
+        description: JSON array of modules that must import from the extracted bundle.
+        default: '["deadline.client", "boto3", "botocore", "awscrt", "_awscrt", "yaml", "yaml._yaml", "xxhash", "psutil"]'
+        type: string
+
+permissions: {}
+
+jobs:
+  bundle:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.oses) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up build Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.build-python-version }}
+
+      - name: Install bundle tooling
+        run: python -m pip install --upgrade pip==26.2.2 uv==0.13.4
+
+      # Use the caller's bundler and live dependency indexes, without a cached bundle.
+      # Resolution conflicts and unavailable native wheels must fail this step.
+      - name: Build installer dependency bundle
+        shell: bash
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: bash -e -o pipefail -c "$BUILD_COMMAND"
+
+      - name: Import dependencies from the bundle
+        shell: python
+        env:
+          BUNDLE_PATH: ${{ inputs.bundle-path }}
+          PYTHON_VERSIONS: ${{ inputs.python-versions }}
+          IMPORT_MODULES: ${{ inputs.import-modules }}
+        run: |
+          import glob
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import textwrap
+          from tempfile import TemporaryDirectory
+          import zipfile
+
+          versions = json.loads(os.environ["PYTHON_VERSIONS"])
+          modules = json.loads(os.environ["IMPORT_MODULES"])
+          for name, values in [("python-versions", versions), ("import-modules", modules)]:
+              if not isinstance(values, list) or not values or not all(
+                  isinstance(value, str) and value for value in values
+              ):
+                  raise ValueError(f"{name} must be a nonempty JSON array of strings")
+
+          bundles = glob.glob(os.environ["BUNDLE_PATH"])
+          if len(bundles) != 1:
+              raise ValueError(f"Expected exactly one dependency bundle, found {bundles}")
+
+          # -I ignores PYTHONPATH and the user's site packages; -S excludes system
+          # site packages. Only the standard library and this extracted bundle remain.
+          probe = """
+          import importlib
+          from pathlib import Path
+          import sys
+
+          bundle = Path(sys.argv[1]).resolve()
+          sys.path.insert(0, str(bundle))
+          for name in sys.argv[2:]:
+              module = importlib.import_module(name)
+              origin = Path(module.__file__).resolve()
+              if bundle not in origin.parents:
+                  raise RuntimeError(f"{name} loaded from outside the bundle: {origin}")
+              print(f"{sys.version.split()[0]}: {name} loaded from {origin}", flush=True)
+          """
+          probe = textwrap.dedent(probe)
+
+          with TemporaryDirectory() as temporary_directory:
+              bundle = Path(temporary_directory) / "bundle"
+              with zipfile.ZipFile(bundles[0]) as archive:
+                  if not archive.namelist():
+                      raise ValueError("Dependency bundle is empty")
+                  archive.extractall(bundle)
+              for version in versions:
+                  subprocess.run(["uv", "python", "install", version], check=True)
+                  python = subprocess.check_output(
+                      ["uv", "python", "find", "--managed-python", version], text=True
+                  ).strip()
+                  subprocess.run(
+                      [python, "-I", "-S", "-c", probe, str(bundle), *modules],
+                      cwd=temporary_directory,
+                      check=True,
+                  )
