@@ -14,6 +14,7 @@ This GitHub org has integrations (such as job submission plugins) for a selectio
  | [Autodesk VRED](https://www.autodesk.com/products/vred/overview/) | [deadline-cloud-for-vred](https://github.com/aws-deadline/deadline-cloud-for-vred)
  | [Blender](https://blender.org) | [deadline-cloud-for-blender](https://github.com/aws-deadline/deadline-cloud-for-blender)
  | [Chaos V-Ray for Maya](https://www.chaos.com/vray/maya) | [deadline-cloud-for-maya](https://github.com/aws-deadline/deadline-cloud-for-maya)
+ | [ComfyUI](https://comfy.org/) | [deadline-cloud-for-comfyui](https://github.com/aws-deadline/deadline-cloud-for-comfyui)
  | [Foundry Nuke](https://www.foundry.com/products/nuke-family/nuke) | [deadline-cloud-for-nuke](https://github.com/aws-deadline/deadline-cloud-for-nuke)
  | [KeyShot Studio](https://www.keyshot.com/) | [deadline-cloud-for-keyshot](https://github.com/aws-deadline/deadline-cloud-for-keyshot)
  | [Maxon Cinema 4D](https://www.maxon.net/en/cinema-4d) | [deadline-cloud-for-cinema-4d](https://github.com/aws-deadline/deadline-cloud-for-cinema-4d)
