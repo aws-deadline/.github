@@ -1,0 +1,5 @@
+# The release train's plan job (rt_plan.py, rt_bump.py, rt_release.py): installed with
+#   pip install --require-hashes --no-deps -r rt-requirements.txt
+# into a fresh virtual environment of that job only. No job that holds a write token or a secret installs anything.
+packaging==26.3 \
+    --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c

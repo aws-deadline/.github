@@ -27,5 +27,9 @@ jobs:
         with:
           python-version: '3.13'
 
+      # The release train's plan modules (rt_bump.py, rt_release.py, rt_plan.py) need packaging, as their job does.
+      - name: Install the release train's test dependencies (hash-pinned)
+        run: python -m pip install --require-hashes --no-deps -r .github/scripts/rt-requirements.txt
+
       - name: Run tests
         run: python -m unittest discover -s test -p "test_*.py" -v
