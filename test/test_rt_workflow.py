@@ -23,7 +23,11 @@ def perms(job: str) -> dict[str, str] | str:
 class TestWorkflow(TestCase):
     def test_each_job_has_its_own_least_permissions(self) -> None:
         self.assertEqual(_scalar(GH.top["permissions"]), "{}")
-        expected: dict[str, dict[str, str] | str] = {"route": {"contents": "read", "pull-requests": "read"}}
+        rw: dict[str, str] = {"contents": "write", "pull-requests": "write"}
+        expected: dict[str, dict[str, str] | str] = {
+            "route": {"contents": "read", "pull-requests": "read"},
+            "plan": {"contents": "read", "pull-requests": "read"},
+            "write": rw, "open-pr": "{}", "release-bump": {"actions": "write", "pull-requests": "read"}}
         self.assertEqual(GH.jobs(), list(expected))
         for job, want in expected.items():
             with self.subTest(job=job):
@@ -60,6 +64,15 @@ class TestWorkflow(TestCase):
                         self.assertTrue(found)
                     else:
                         self.assertEqual(found, [checks[job]] if job in checks else [])
+
+    def test_the_token_jobs_hold_nothing_else(self) -> None:
+        for job, command in (("open-pr", "open-pr"),):
+            with self.subTest(job=job):
+                body = _body(GH.job(job))
+                self.assertEqual(_scalar(GH.steps(job)[-1]["run"]),
+                                 f"python3 workflow-tooling/.github/scripts/release_train.py {command}")
+                for forbidden in ("github.token", "aws-actions/", "pip install", "vars.", "role_arn", "id-token"):
+                    self.assertNotIn(forbidden, body)
 
 
 if __name__ == "__main__":

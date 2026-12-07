@@ -2,6 +2,8 @@
 # and then only to run the train's fix agent (the gateway's fix phase).
 #
 #   upstream publish --dispatch (token, wake-up only)--> this workflow in the downstream repository
+#   route -> plan (read) --bundle--> write (GITHUB_TOKEN push to bot/rt-bump) --doc--> open-pr (PR token) -> CI runs
+#   bump PR merged --push--> route -> release-bump (the repository's own Release: Bump opens the release PR)
 # A dispatch carries no inputs: every run recomputes from the published releases, so a duplicate or missing dispatch
 # is harmless, and the daily schedule is the backstop. The Monday schedule (and the daily runs after it) also asks
 # for a weekly release of what is merged, through Release: Bump. See .github/scripts/release_train.py, rt_route.py,
@@ -9,6 +11,19 @@
 #
 # Isolation, one job per credential (step-level secret scoping is no boundary: a job's steps share its filesystem):
 #   route      contents/pull-requests read     reads the event and the API; decides what runs
+#   plan       contents/pull-requests read     the only job that installs a Python dependency (packaging, hash-pinned)
+#                                              or runs a tool on the caller's code (cargo update for Cargo.lock); it
+#                                              checks out the default branch without credentials and writes a git
+#                                              bundle artifact, never a ref
+#   write      contents/pull-requests write    pushes only bot/rt-bump, only the bump's files, only the Actions
+#                                              bot's commits, with the lease the plan saw
+#   open-pr    no permissions; pr_token        opens the PR, or closes and reopens it, so its CI starts on its own
+#                                              (GITHUB_TOKEN events start no workflows); refuses a PR labelled
+#                                              agent-modified or needs-human or with an Agent-Session or a person's
+#                                              commit
+#   release-bump actions write, PRs read       the repository's own Release: Bump, unless its PR is open
+# The PAT-holding jobs (open-pr, dispatch) run nothing but the commit-pinned checkout of this workflow's own commit
+# and the stdlib-only script; what they act on is the caller's inputs and other jobs' outputs, parsed strictly.
 # Every job's only checkout of this repository is at job.workflow_sha.
 #
 # Caller contract: the caller (release_train.yml) must run on the daily cron "17 6 * * *" (the backstop) and the
@@ -161,3 +176,213 @@ jobs:
           # Whether the caller passes the AWS role (the fix jobs need it); the value itself never reaches this job.
           RT_HAS_ROLE: ${{ secrets.role_arn != '' }}
         run: python3 workflow-tooling/.github/scripts/release_train.py route
+
+  plan:
+    name: Plan
+    needs: route
+    if: ${{ needs.route.outputs.route == 'bump' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # check out the default branch and read the parents' releases
+      pull-requests: read # the open bump and release PRs
+    outputs:
+      status: ${{ steps.plan.outputs.status }}
+      kind: ${{ steps.plan.outputs.kind }}
+      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
+    steps:
+      - name: Check the release-train script's source
+        env:
+          RT_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          RT_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if ! [[ "$RT_WORKFLOW_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] ||
+             ! [[ "$RT_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The job context does not name this workflow's repository and commit; the release-train script has no trusted source."
+            exit 1
+          fi
+          echo "The release-train script comes from $RT_WORKFLOW_REPOSITORY at $RT_WORKFLOW_SHA, this workflow's own commit."
+
+      - name: Check out the release-train script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: workflow-tooling
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+          submodules: false
+
+      # The default branch at the routed commit (route refuses any other ref), with its tags for the release version.
+      - name: Check out the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: repo
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+
+      - name: Install the plan's Python dependencies (hash-pinned)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/rt-venv"
+          "$RUNNER_TEMP/rt-venv/bin/python" -m pip install --quiet --require-hashes --no-deps \
+            -r workflow-tooling/.github/scripts/rt-requirements.txt
+
+      - name: Plan the bump or the release
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RT_ROUTE: ${{ needs.route.outputs.route }}
+          RT_MODE: ${{ inputs.mode }}
+          RT_PARENTS: ${{ inputs.parents }}
+          RT_SCHEDULE: ${{ github.event.schedule }}
+          # false pauses the weekly release; empty if unset.
+          RT_WEEKLY_ENABLED: ${{ vars.RELEASE_TRAIN_WEEKLY }}
+          RT_REPO_DIR: repo
+          RT_PLAN_DIR: ${{ runner.temp }}/rt-plan
+        run: |
+          "$RUNNER_TEMP/rt-venv/bin/python" workflow-tooling/.github/scripts/release_train.py plan
+
+      - name: Upload the plan
+        if: ${{ steps.plan.outputs.status == 'write' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rt-plan
+          path: ${{ runner.temp }}/rt-plan
+          retention-days: 1
+          if-no-files-found: error
+
+  write:
+    name: Write the bot branch
+    needs: plan
+    if: ${{ needs.plan.outputs.status == 'write' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # push bot/rt-bump
+      pull-requests: write # retitle the open PR, comment on it, or open it without a PR token
+    outputs:
+      open_pr: ${{ steps.write.outputs.open_pr }}
+      open_pr_flag: ${{ steps.write.outputs.open_pr_flag }}
+    steps:
+      - name: Check the release-train script's source
+        env:
+          RT_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          RT_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if ! [[ "$RT_WORKFLOW_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] ||
+             ! [[ "$RT_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The job context does not name this workflow's repository and commit; the release-train script has no trusted source."
+            exit 1
+          fi
+          echo "The release-train script comes from $RT_WORKFLOW_REPOSITORY at $RT_WORKFLOW_SHA, this workflow's own commit."
+
+      - name: Check out the release-train script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: workflow-tooling
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+          submodules: false
+
+      - name: Download the plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rt-plan
+          path: ${{ runner.temp }}/rt-plan
+
+      - name: Push the bot branch
+        id: write
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RT_MODE: ${{ inputs.mode }}
+          RT_PLAN_DIR: ${{ runner.temp }}/rt-plan
+          RT_PLAN_SHA256: ${{ needs.plan.outputs.plan_sha256 }}
+          # Whether the open-pr job has a token to open the PR with; the value itself never reaches this job.
+          RT_HAS_PR_TOKEN: ${{ secrets.pr_token != '' }}
+        run: python3 workflow-tooling/.github/scripts/release_train.py write
+
+  # The only job that sees the PR token, for the reason the dispatch job is the only one that sees the dispatch
+  # tokens: a fresh runner, no permissions (its GITHUB_TOKEN can do nothing), no OIDC token, and nothing but the
+  # commit-pinned checkout of this workflow's own commit and the script's open-pr command, which parses the write
+  # job's output strictly and may only open, or close and reopen, this repository's bot PR.
+  open-pr:
+    name: Open the PR so its CI runs
+    needs: write
+    if: ${{ needs.write.outputs.open_pr_flag == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Check the release-train script's source
+        env:
+          RT_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          RT_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if ! [[ "$RT_WORKFLOW_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] ||
+             ! [[ "$RT_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The job context does not name this workflow's repository and commit; the release-train script has no trusted source."
+            exit 1
+          fi
+          echo "The release-train script comes from $RT_WORKFLOW_REPOSITORY at $RT_WORKFLOW_SHA, this workflow's own commit."
+
+      - name: Check out the release-train script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: workflow-tooling
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+          submodules: false
+
+      - name: Open the PR with the PR token
+        env:
+          RT_PR_TOKEN: ${{ secrets.pr_token }}
+          RT_OPEN_PR_DOC: ${{ needs.write.outputs.open_pr }}
+          # The runner drops an output holding a masked value; with the flag, an empty doc fails instead of passing.
+          RT_OPEN_PR_FLAG: ${{ needs.write.outputs.open_pr_flag }}
+        run: python3 workflow-tooling/.github/scripts/release_train.py open-pr
+
+  release-bump:
+    name: Dispatch Release Bump (live)
+    needs: [route, plan]
+    if: >-
+      ${{ !cancelled() && inputs.mode == 'live' &&
+      (needs.route.outputs.route == 'release' || needs.plan.outputs.status == 'release-bump') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # dispatch this repository's own Release: Bump
+      pull-requests: read # skip while its PR is open
+    steps:
+      - name: Check the release-train script's source
+        env:
+          RT_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          RT_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if ! [[ "$RT_WORKFLOW_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] ||
+             ! [[ "$RT_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The job context does not name this workflow's repository and commit; the release-train script has no trusted source."
+            exit 1
+          fi
+          echo "The release-train script comes from $RT_WORKFLOW_REPOSITORY at $RT_WORKFLOW_SHA, this workflow's own commit."
+
+      - name: Check out the release-train script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: workflow-tooling
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+          submodules: false
+
+      - name: Dispatch Release Bump
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RT_MODE: ${{ inputs.mode }}
+        run: python3 workflow-tooling/.github/scripts/release_train.py release-bump
