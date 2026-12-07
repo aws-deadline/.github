@@ -4,6 +4,7 @@
 #   upstream publish --dispatch (token, wake-up only)--> this workflow in the downstream repository
 #   route -> plan (read) --bundle--> write (GITHUB_TOKEN push to bot/rt-bump) --doc--> open-pr (PR token) -> CI runs
 #   bump PR merged --push--> route -> release-bump (the repository's own Release: Bump opens the release PR)
+#   Release: Publish succeeded --workflow_run--> route -> dispatch (tokens) of the downstream repositories
 # A dispatch carries no inputs: every run recomputes from the published releases, so a duplicate or missing dispatch
 # is harmless, and the daily schedule is the backstop. The Monday schedule (and the daily runs after it) also asks
 # for a weekly release of what is merged, through Release: Bump. See .github/scripts/release_train.py, rt_route.py,
@@ -22,6 +23,7 @@
 #                                              agent-modified or needs-human or with an Agent-Session or a person's
 #                                              commit
 #   release-bump actions write, PRs read       the repository's own Release: Bump, unless its PR is open
+#   dispatch   no permissions; dispatch tokens release_train.yml of each dispatch_repos repository
 # The PAT-holding jobs (open-pr, dispatch) run nothing but the commit-pinned checkout of this workflow's own commit
 # and the stdlib-only script; what they act on is the caller's inputs and other jobs' outputs, parsed strictly.
 # Every job's only checkout of this repository is at job.workflow_sha.
@@ -386,3 +388,43 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           RT_MODE: ${{ inputs.mode }}
         run: python3 workflow-tooling/.github/scripts/release_train.py release-bump
+
+  # The only job that sees the dispatch tokens (see open-pr). Its targets are the caller's committed dispatch_repos
+  # input, never another job's output; the version only names the dispatch.
+  dispatch:
+    name: Dispatch the downstream release trains
+    needs: route
+    if: ${{ needs.route.outputs.route == 'publish' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Check the release-train script's source
+        env:
+          RT_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          RT_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if ! [[ "$RT_WORKFLOW_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] ||
+             ! [[ "$RT_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The job context does not name this workflow's repository and commit; the release-train script has no trusted source."
+            exit 1
+          fi
+          echo "The release-train script comes from $RT_WORKFLOW_REPOSITORY at $RT_WORKFLOW_SHA, this workflow's own commit."
+
+      - name: Check out the release-train script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: workflow-tooling
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+          submodules: false
+
+      - name: Dispatch the downstream release trains
+        env:
+          RT_DISPATCH_TOKEN_OPENJOBDESCRIPTION: ${{ secrets.dispatch_token_openjd }}
+          RT_DISPATCH_TOKEN_AWS_DEADLINE: ${{ secrets.dispatch_token_aws_deadline }}
+          RT_DISPATCH_REPOS: ${{ inputs.dispatch_repos }}
+          RT_RELEASE_VERSION: ${{ needs.route.outputs.version }}
+        run: python3 workflow-tooling/.github/scripts/release_train.py dispatch-children

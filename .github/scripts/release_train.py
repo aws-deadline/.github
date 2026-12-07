@@ -13,6 +13,8 @@
 #   open-pr             the only code that sees the PR token: opens the PR, or closes and reopens it, so its CI runs
 #                       on its own. Never for a PR the fix agent or a person has touched.
 #   release-bump        the repository's own Release: Bump (GITHUB_TOKEN)
+#   dispatch-children   the only code that sees the dispatch tokens: release_train.yml of each dispatch_repos
+#                       repository after a release
 #
 # Nothing here checks out or executes repository code: a bundle is fetched into a bare repository and only
 # inspected with git plumbing. A token reaches git only through the environment of the one fetch or push that
@@ -50,8 +52,18 @@ LABELS = {"agent-modified": ("d93f0b", "Contains commits written by the release 
 DISPATCHABLE = frozenset({"release_bump.yml"})
 # Release: Bump's one input (the repositories' release_bump.yml).
 BUMP_INPUTS: dict[str, frozenset[str]] = {"force_version_bump": frozenset({"", "patch", "minor", "major"})}
+# The one workflow of a downstream repository the dispatch job may start.
+FANOUT_WORKFLOW = "release_train.yml"
+# The organizations a dispatched repository may belong to (owner, lower case: GitHub owners are case-insensitive), each
+# with the environment variable of its own dispatch token and its display name.
+DISPATCH_TOKEN_ENV: dict[str, str] = {"openjobdescription": "RT_DISPATCH_TOKEN_OPENJOBDESCRIPTION",
+                                      "aws-deadline": "RT_DISPATCH_TOKEN_AWS_DEADLINE"}
+DISPATCH_ORG_NAMES: dict[str, str] = {"openjobdescription": "OpenJobDescription", "aws-deadline": "aws-deadline"}
 REPO_NAME = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
+PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,99}", re.ASCII)
+STRICT_VERSION = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}", re.ASCII)
 BRANCH_NAME = re.compile(r"(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,100}(?<![./])")
+DISPATCH_ATTEMPTS = 3
 GUARDED_PREFIXES = (".github/",)
 GUARDED_FILES = frozenset({".gitmodules"})
 MAX_BUNDLE_BYTES = 200 * 1024 * 1024
@@ -442,6 +454,65 @@ def _compact(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=True)
 
 
+# -- the dispatch job ------------------------------------------------------------
+
+
+def dispatch_org(repo: str) -> str:
+    """The organization (lower case) whose token dispatches `repo`: its owner. Not a key of DISPATCH_TOKEN_ENV when
+    the repo is refused."""
+    return repo.split("/", 1)[0].lower()
+
+
+def parse_repos(text: str) -> frozenset[str]:
+    """The caller's hard-coded dispatch_repos: owner/repo names separated by commas, spaces or lines."""
+    return frozenset(r for r in re.split(r"[\s,]+", text or "") if r)
+
+
+def _dispatch_one(repo: str, tokens: dict[str, str], api_for: Callable[[str], Callable[..., Any]],
+                  sleep: Callable[[float], None]) -> dict[str, Any]:
+    """release_train.yml of `repo` on its default branch, with its organization's token only."""
+    out: dict[str, Any] = {"repo": repo, "ok": False, "status": 0, "outcome": "refused", "error": ""}
+    if not REPO_NAME.fullmatch(repo) or ".." in repo:
+        out["error"] = f"a dispatch may start only {FANOUT_WORKFLOW} of an owner/repo"
+        return out
+    org: str = dispatch_org(repo)
+    if org not in DISPATCH_TOKEN_ENV:
+        out["error"] = f"{repo} is owned by neither OpenJobDescription nor aws-deadline"
+        return out
+    # Only this organization's token: a missing one skips the target, never falling back to the other's.
+    token: str = tokens.get(org, "")
+    if not token:
+        out.update(outcome="no-token", error=f"no dispatch token is configured for {DISPATCH_ORG_NAMES[org]}")
+        return out
+    api: Callable[..., Any] = api_for(token)
+    try:
+        ref: str = str(api("GET", f"/repos/{repo}")["default_branch"])
+    except (ApiError, KeyError, TypeError, OSError, ValueError) as e:
+        out.update(outcome="failed", status=getattr(e, "status", 0), error=f"reading {repo}: {type(e).__name__}")
+        return out
+    if not BRANCH_NAME.fullmatch(ref):
+        out["error"] = f"{repo}'s default branch {ref[:100]!r} is not a branch name"
+        return out
+    for attempt in range(1, DISPATCH_ATTEMPTS + 1):
+        try:
+            api("POST", f"/repos/{repo}/actions/workflows/{FANOUT_WORKFLOW}/dispatches", {"ref": ref})
+            out.update(ok=True, status=204, outcome="dispatched")
+            return out
+        except ApiError as e:
+            out.update(outcome="failed", status=e.status, error=f"HTTP {e.status}")
+            if e.status < 500 and e.status != 429:
+                return out  # a rejected token (401/403) or a 404/422 answers the same every time
+        except (OSError, ValueError) as e:
+            out.update(outcome="failed", status=0, error=type(e).__name__)
+        if attempt < DISPATCH_ATTEMPTS:
+            sleep(2.0 * attempt)
+    return out
+
+
+class DispatchInputError(ValueError):
+    """A release the dispatch job will not dispatch for: it fails that job before anything is sent."""
+
+
 # -- the train's jobs -------------------------------------------------------------
 
 BUMP_BRANCH = "bot/rt-bump"
@@ -789,6 +860,40 @@ def run_write() -> int:
     return 0
 
 
+def dispatch_children(repos: frozenset[str], package: str, version: str, tokens: dict[str, str],
+                      api_for: Callable[[str], Callable[..., Any]],
+                      sleep: Callable[[float], None] = time.sleep) -> list[dict[str, Any]]:
+    """After a release: release_train.yml of each of the caller's dispatch_repos on its default branch, each with its
+    organization's token. The targets are the caller's committed input only, never another job's output."""
+    if not STRICT_VERSION.fullmatch(version) or not PACKAGE_NAME.fullmatch(package):
+        raise DispatchInputError("the release names no package and X.Y.Z version")
+    return [_dispatch_one(repo, tokens, api_for, sleep) for repo in sorted(repos)]
+
+
+def run_dispatch_children() -> int:
+    version: str = os.environ.get("RT_RELEASE_VERSION", "")
+    package: str = os.environ.get("GITHUB_REPOSITORY", "").split("/", 1)[-1].lower()
+    repos: frozenset[str] = parse_repos(os.environ.get("RT_DISPATCH_REPOS", ""))
+    if not repos:
+        print("No downstream dispatches (dispatch_repos is empty).")
+        return 0
+    tokens: dict[str, str] = {org: os.environ.get(env, "").strip() for org, env in DISPATCH_TOKEN_ENV.items()}
+    base: str = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    try:
+        results: list[dict[str, Any]] = dispatch_children(repos, package, version, tokens,
+                                                          lambda t: github_api(t, base))
+    except DispatchInputError as e:
+        print(f"::error::{e}; nothing was dispatched.")
+        return 1
+    lines: list[str] = ["## Downstream dispatches", "", "| repository | result |", "| --- | --- |"]
+    for r in results:
+        lines.append(f"| {r['repo']} | {r['outcome']}{': ' + r['error'] if r['error'] else ''} |")
+        if not r["ok"]:
+            print(f"::warning::dispatch of {r['repo']}: {r['outcome']}: {r['error']}")
+    _summary_line("\n".join(lines))
+    return 0
+
+
 def run_release_bump() -> int:
     """Live mode: the repository's own Release: Bump on the default branch (GITHUB_TOKEN), unless its PR is open."""
     repo: str = os.environ["GITHUB_REPOSITORY"]
@@ -848,7 +953,8 @@ def run_route() -> int:
 
 
 GH_COMMANDS: dict[str, Callable[[], int]] = {
-    "route": run_route, "write": run_write, "open-pr": run_open_pr, "release-bump": run_release_bump}
+    "route": run_route, "write": run_write, "open-pr": run_open_pr,
+    "dispatch-children": run_dispatch_children, "release-bump": run_release_bump}
 
 
 def main(argv: list[str]) -> int:
