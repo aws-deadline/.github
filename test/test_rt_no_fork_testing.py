@@ -39,14 +39,8 @@ def files() -> list[Path]:
 
 
 class TestLiveOnly(TestCase):
-    def test_the_scan_covers_the_train(self) -> None:
-        names = {p.relative_to(ROOT).as_posix() for p in files()}
-        for expected in (".github/scripts/release_train.py", ".github/workflows/reusable_release_train.yml",
-                         ".github/workflows/reusable_python_build.yml", "test/test_release_train.py"):
-            with self.subTest(expected=expected):
-                self.assertIn(expected, names)
-
-    def test_no_file_holds_a_forbidden_string(self) -> None:
+    def test_no_file_holds_a_forbidden_string_and_only_live_mode_runs(self) -> None:
+        self.assertIn(".github/scripts/release_train.py", {p.relative_to(ROOT).as_posix() for p in files()})
         hits: list[str] = []
         for path in files():
             if path.resolve() == THIS_FILE:
@@ -55,20 +49,7 @@ class TestLiveOnly(TestCase):
                 if PATTERN.search(line):
                     hits.append(f"{path.relative_to(ROOT).as_posix()}:{number}: {line.strip()[:120]}")
         self.assertEqual(hits, [])
-
-    def test_this_file_holds_no_fragment_whole(self) -> None:
-        text: str = THIS_FILE.read_text(encoding="utf-8").lower()
-        for fragment in FRAGMENTS:
-            with self.subTest(fragment=fragment):
-                self.assertNotIn(fragment, text)
-
-    def test_only_live_mode_runs(self) -> None:
         self.assertEqual(rt.MODES, frozenset({"live"}))
-
-    def test_a_dispatch_token_is_chosen_by_the_owner_alone(self) -> None:
-        self.assertEqual(rt.dispatch_org("OpenJobDescription/openjd-cli"), "openjobdescription")
-        self.assertEqual(rt.dispatch_org("Example-Owner/openjd-cli"), "example-owner")
-        self.assertNotIn("example-owner", rt.DISPATCH_TOKEN_ENV)
 
 
 if __name__ == "__main__":

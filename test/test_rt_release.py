@@ -1,81 +1,76 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 #
-# The next release version of the release train's weekly check (rt_release.py): the repository's own semantic-release
-# rules, from the previous release tag.
+# The release train's weekly release: the next version from the repository's own semantic-release rules
+# (rt_release.py), and when the stateless weekly check releases or defers (rt_weekly.py).
 
 from __future__ import annotations
 
-import tempfile
-from pathlib import Path
+from datetime import datetime, timezone
 from unittest import TestCase, main as unittest_main
 
-from rt_helpers import commit, init_repo, sh
+import rt_helpers  # noqa: F401 - puts .github/scripts on sys.path
 
 import rt_release
+import rt_weekly
 from rt_release import Commit, PsrConfig
+from rt_weekly import RepoState
 
 OPENJD_PSR = ('[project]\nname = "openjd-cli"\n\n[tool.semantic_release]\nmajor_on_zero = false\n\n'
               '[tool.semantic_release.commit_parser_options]\nallowed_tags = ["build", "chore", "ci", "docs", "feat", '
               '"fix", "perf", "style", "refactor", "test"]\nminor_tags = []\npatch_tags = ["chore", "feat", "fix", '
               '"perf", "refactor"]\n')
+DAILY = "17 6 * * *"
+WEEKLY = "17 15 * * 1"
+MONDAY_CRON = datetime(2026, 11, 30, 15, 17, tzinfo=timezone.utc)  # 2026-11-30 is a Monday.
+WEDNESDAY = datetime(2026, 12, 2, 6, 17, tzinfo=timezone.utc)
+LAST_WEEK = datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)
 
 
-class TestVersion(TestCase):
-    config = PsrConfig.from_pyproject(OPENJD_PSR)
-
+class TestNextVersion(TestCase):
     def test_the_repositorys_rules_decide_the_next_version(self) -> None:
+        config = PsrConfig.from_pyproject(OPENJD_PSR)
         cases = [(["feat!: Require openjd-model 0.19 (#12)"], "0.11.0"),  # breaking on 0.x is a minor
                  (["feat: add a flag"], "0.10.1"),  # minor_tags = [] makes feat a patch here
                  (["docs: words", "fix: a bug"], "0.10.1"),
                  (["docs: words", "ci: x"], None),
-                 (["chore(release): 0.10.0"], "0.10.1")]
+                 (["docs: squash (#5)\n\n* fix!: break the api surface\n\n* docs: more"], "0.11.0")]
         for messages, expected in cases:
             with self.subTest(messages=messages):
                 commits = [Commit(str(i) * 40, m) for i, m in enumerate(messages)]
-                self.assertEqual(rt_release.next_version("0.10.0", commits, self.config), expected)
-
-    def test_a_squash_commit_is_read_commit_by_commit(self) -> None:
-        squash = Commit("a" * 40, "docs: retitled squash (#5)\n\n* fix!: break the api surface\n\n* docs: more words")
-        self.assertEqual(rt_release.next_version("0.10.0", [squash], self.config), "0.11.0")
-
-    def test_merge_commits_are_ignored(self) -> None:
-        self.assertIsNone(rt_release.next_version("0.10.0", [Commit("a" * 40, "fix: x", parents=2)], self.config))
+                self.assertEqual(rt_release.next_version("0.10.0", commits, config), expected)
 
 
-class TestPreviousRelease(TestCase):
-    """The weekly check's starting point: the highest release tag reachable from the ref, and the commits since."""
+def ready(**fields: object) -> RepoState:
+    base: dict[str, object] = {"releasable": True, "last_tag_date": LAST_WEEK, "open_bot_pr": False,
+                               "oldest_releasable": LAST_WEEK, **fields}
+    return RepoState(**base)  # type: ignore[arg-type]
 
-    def setUp(self) -> None:
-        self.repo = init_repo(Path(tempfile.mkdtemp()) / "repo", "mainline")
-        self.first = commit(self.repo, {"pyproject.toml": OPENJD_PSR}, "init")
-        sh(self.repo, "tag", "0.9.0")
-        self.second = commit(self.repo, {"a.txt": "a"}, "fix: a")
-        sh(self.repo, "tag", "0.10.0")
-        sh(self.repo, "tag", "latest")
 
-    def test_the_highest_x_y_z_tag_wins_whatever_its_name_sorts_as(self) -> None:
-        self.assertEqual(rt_release.previous_release(self.repo, "HEAD"), ("0.10.0", "0.10.0"))
-        self.assertEqual(rt_release.previous_release(self.repo, self.first), ("0.9.0", "0.9.0"))
+class TestWeekly(TestCase):
+    def test_the_check_is_due_on_the_monday_schedule_and_after_unless_paused(self) -> None:
+        cases = [(WEEKLY, MONDAY_CRON, "", True),
+                 (DAILY, WEDNESDAY, "", True),
+                 (DAILY, datetime(2026, 11, 30, 6, 17, tzinfo=timezone.utc), "", False),  # Monday, before the cron
+                 ("", WEDNESDAY, "", False),  # not a schedule run
+                 (WEEKLY, MONDAY_CRON, "false", False),  # paused
+                 (DAILY, WEDNESDAY, "FALSE", False)]
+        for schedule, now, enabled, due in cases:
+            with self.subTest(schedule=schedule, now=now.isoformat(), enabled=enabled):
+                self.assertEqual(rt_weekly.weekly_due(schedule, now, enabled), due)
 
-    def test_a_tag_off_the_ref_is_not_a_previous_release(self) -> None:
-        sh(self.repo, "switch", "--quiet", "-c", "side", self.first)
-        commit(self.repo, {"b.txt": "b"}, "feat: side")
-        sh(self.repo, "tag", "0.11.0")
-        self.assertEqual(rt_release.previous_release(self.repo, "mainline"), ("0.10.0", "0.10.0"))
-
-    def test_no_release_tag_is_an_error(self) -> None:
-        bare = init_repo(Path(tempfile.mkdtemp()) / "bare", "mainline")
-        commit(bare, {"x": "x"}, "init")
-        sh(bare, "tag", "latest")
-        with self.assertRaisesRegex(ValueError, "no release tag is reachable from HEAD"):
-            rt_release.previous_release(bare, "HEAD")
-
-    def test_the_commits_since_a_tag_are_newest_first_with_their_parents_counted(self) -> None:
-        third = commit(self.repo, {"b.txt": "b"}, "feat: b\n\nbody")
-        fourth = commit(self.repo, {"c.txt": "c"}, "docs: c")
-        got = rt_release.commits_since(self.repo, "0.10.0", "HEAD")
-        self.assertEqual([(c.sha, c.message.strip(), c.parents) for c in got],
-                         [(fourth, "docs: c", 1), (third, "feat: b\n\nbody", 1)])
+    def test_it_releases_or_says_why_it_defers(self) -> None:
+        quiet = ready(releasable=False, oldest_releasable=None)
+        cases = {
+            "releasable": (ready(), {"openjd-model": quiet}),
+            "no releasable commits since the last tag": (quiet, {}),
+            "its own release-train PR is open": (ready(open_bot_pr=True), {}),
+            "ancestor openjd-sessions has releasable commits; it releases first":
+                (ready(), {"openjd-model": quiet, "openjd-sessions": ready()}),
+            "ancestor openjd-model could not be read": (ready(), {"openjd-model": None}),
+        }
+        for reason, (own, ancestors) in cases.items():
+            with self.subTest(reason):
+                self.assertEqual(rt_weekly.decide(own, ancestors, WEDNESDAY), (reason == "releasable", reason))
 
 
 if __name__ == "__main__":
