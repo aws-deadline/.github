@@ -1,0 +1,163 @@
+# The OpenJD release train. Normal releases run here in GitHub Actions; AWS is asked only when a bump PR's CI fails,
+# and then only to run the train's fix agent (the gateway's fix phase).
+#
+#   upstream publish --dispatch (token, wake-up only)--> this workflow in the downstream repository
+# A dispatch carries no inputs: every run recomputes from the published releases, so a duplicate or missing dispatch
+# is harmless, and the daily schedule is the backstop. The Monday schedule (and the daily runs after it) also asks
+# for a weekly release of what is merged, through Release: Bump. See .github/scripts/release_train.py, rt_route.py,
+# rt_plan.py, rt_bump.py, rt_pins.py, rt_release.py and rt_weekly.py.
+#
+# Isolation, one job per credential (step-level secret scoping is no boundary: a job's steps share its filesystem):
+#   route      contents/pull-requests read     reads the event and the API; decides what runs
+# Every job's only checkout of this repository is at job.workflow_sha.
+#
+# Caller contract: the caller (release_train.yml) must run on the daily cron "17 6 * * *" (the backstop) and the
+# Monday cron "17 15 * * 1" (the weekly release; rt_weekly.py matches these exact strings), on push to the default
+# branch, on workflow_run of ["Release: Publish", <ci_workflow>] with types [completed], and on workflow_dispatch with
+# a boolean input release, forwarded as the release input. Recommended: concurrency group release-train with
+# cancel-in-progress false, so runs wait for each other instead of racing on bot/rt-bump. For example:
+#   on:
+#     schedule: [{cron: "17 6 * * *"}, {cron: "17 15 * * 1"}]
+#     workflow_dispatch: {inputs: {release: {type: boolean, default: false}}}
+#     push: {branches: [mainline]}
+#     workflow_run: {workflows: ["Release: Publish", "Code Quality"], types: [completed]}
+#   concurrency: {group: release-train, cancel-in-progress: false}
+#   jobs:
+#     train:
+#       uses: <owner>/.github/.github/workflows/reusable_release_train.yml@mainline
+#       permissions: {contents: write, pull-requests: write, actions: write, id-token: write}
+#       with: {mode: "${{ vars.RELEASE_TRAIN_MODE }}", node: cli, parents: "...", ci_workflow: "Code Quality",
+#              release: "${{ inputs.release == true }}"}
+#       secrets: {role_arn: "${{ secrets.RELEASE_TRAIN_ROLE }}", pr_token: "${{ secrets.RELEASE_TRAIN_PR_TOKEN }}"}
+
+name: Release train
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "The train's mode, from the caller's RELEASE_TRAIN_MODE variable. Only live runs; any other value runs nothing. The gateway refuses a fix request whose mode differs from the repository's."
+        required: true
+        type: string
+      release_branch:
+        description: "The branch Release: Publish runs from (the workflow_run check)."
+        required: false
+        type: string
+        default: "mainline"
+      node:
+        description: "The repository's name in the train (model, sessions, cli, worker-agent), shown in the route job's summary."
+        required: false
+        type: string
+        default: ""
+      parents:
+        description: "The parents this repository pins or waits for: <package>=<owner>/<repo> (pinned), <package>=<owner>/<repo>?order (ordering only), crate:<name> (a crates.io crate), separated by spaces or commas."
+        required: false
+        type: string
+        default: ""
+      dispatch_repos:
+        description: "The owner/repo names whose release_train.yml this repository dispatches after a release."
+        required: false
+        type: string
+        default: ""
+      ci_workflow:
+        description: "The name of the repository's PR CI workflow; its failure on the bump PR asks for the fix agent."
+        required: false
+        type: string
+        default: "Code Quality"
+      release:
+        description: "A maintainer's workflow_dispatch: release what is merged now instead of bumping."
+        required: false
+        type: boolean
+        default: false
+      aws_region:
+        description: "AWS region for the role's credentials (fix jobs). The caller's RELEASE_TRAIN_REGION variable takes precedence."
+        required: false
+        type: string
+        default: "us-west-2"
+      gateway_function:
+        description: "Name or full ARN of the gateway Lambda function (fix jobs). The caller's RELEASE_TRAIN_GATEWAY variable takes precedence."
+        required: false
+        type: string
+        default: "rt-train-gateway"
+      gateway_audience:
+        description: "Audience of the OIDC ID token the gateway verifies."
+        required: false
+        type: string
+        default: "rt-train-gateway"
+      wait_minutes:
+        description: "How long a fix run waits for its train's next handoff (at most 65)."
+        required: false
+        type: number
+        default: 60
+    secrets:
+      role_arn:
+        description: "Optional: ARN of the OIDC role that may invoke the gateway (the fix jobs). Without it no fix agent runs."
+        required: false
+      pr_token:
+        description: "Optional token of a bot user with Pull requests: read and write on this repository and nothing else (and Contents: read when the repository is private), used only by the open-pr job so the train's PRs start their CI on their own. Not a dispatch token. Without it the write job opens the PR with GITHUB_TOKEN and a maintainer starts its CI."
+        required: false
+      dispatch_token_openjd:
+        description: "Optional fine-grained token (Actions: read and write) that runs release_train.yml in the OpenJobDescription repositories of dispatch_repos. Only the dispatch job receives it."
+        required: false
+      dispatch_token_aws_deadline:
+        description: "Optional fine-grained token (Actions: read and write) that runs release_train.yml in the aws-deadline repositories of dispatch_repos. Only the dispatch job receives it."
+        required: false
+
+permissions: {}
+
+jobs:
+  route:
+    name: Route
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # the pushed commit's PR and the release tags
+      pull-requests: read # the bump PR behind a CI run
+    outputs:
+      route: ${{ steps.route.outputs.route }}
+      fix_poll: ${{ steps.route.outputs.fix_poll }}
+      version: ${{ steps.route.outputs.version }}
+      sha: ${{ steps.route.outputs.sha }}
+      pr: ${{ steps.route.outputs.pr }}
+      head_sha: ${{ steps.route.outputs.head_sha }}
+      run_id: ${{ steps.route.outputs.run_id }}
+    steps:
+      # The script comes from exactly the repository and commit of this workflow file (the job context's
+      # workflow_repository and workflow_sha), so the AWS role's job_workflow_ref pin and the gateway's workflow
+      # check cover the script too, and no caller can name another source. An empty or malformed value fails here
+      # rather than letting actions/checkout fall back to the caller's repository.
+      - name: Check the release-train script's source
+        env:
+          RT_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          RT_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if ! [[ "$RT_WORKFLOW_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] ||
+             ! [[ "$RT_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The job context does not name this workflow's repository and commit; the release-train script has no trusted source."
+            exit 1
+          fi
+          echo "The release-train script comes from $RT_WORKFLOW_REPOSITORY at $RT_WORKFLOW_SHA, this workflow's own commit."
+
+      - name: Check out the release-train script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: workflow-tooling
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+          submodules: false
+
+      - name: Route the event
+        id: route
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RT_MODE: ${{ inputs.mode }}
+          RT_SCHEDULE: ${{ github.event.schedule }}
+          RT_RELEASE: ${{ inputs.release }}
+          RT_CI_WORKFLOW: ${{ inputs.ci_workflow }}
+          RT_RELEASE_BRANCH: ${{ inputs.release_branch }}
+          RT_NODE: ${{ inputs.node }}
+          # Whether the caller passes the AWS role (the fix jobs need it); the value itself never reaches this job.
+          RT_HAS_ROLE: ${{ secrets.role_arn != '' }}
+        run: python3 workflow-tooling/.github/scripts/release_train.py route
