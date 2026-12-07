@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 #
-# The release train's write-side jobs (release_train.py): open-pr (the only PR-token code), write (the plan's bump)
-# and release-bump.
+# The release train's write-side jobs (release_train.py): open-pr (the only PR-token code), write (the plan's bump),
+# the fix path (what a fix job may do and push) and release-bump.
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ REPO = "OpenJobDescription/openjd-cli"
 HEAD = "b" * 40
 BOT = {"login": "github-actions[bot]"}
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+FIX_URL = "https://example-bucket.s3.us-west-2.amazonaws.com/trains/t/handoff/cli/pr/x.bundle?X-Amz-Signature=s"
 
 
 def bot_commit(sha: str = HEAD, message: str = "feat!: Require openjd-model 0.19\n\nSigned-off-by: x"
@@ -149,10 +150,10 @@ class Origin(TestCase):
         sh(self.work, "bundle", "create", "--quiet", str(out), "refs/heads/bot/rt-bump", f"^{self.base}")
         return tip, out.read_bytes()
 
-    def ctx(self, api: Any, data: bytes = b"") -> rt.Context:
+    def ctx(self, api: Any, data: bytes = b"", fix: bool = False) -> rt.Context:
         (self.tmp / "wd").mkdir(exist_ok=True)
         return rt.Context(repo=REPO, default_branch="mainline", token="", mode="live", workdir=self.tmp / "wd",
-                          api=api, download=lambda u, n: data, remote_url=str(self.origin))
+                          api=api, download=lambda u, n: data, remote_url=str(self.origin), fix=fix)
 
     def remote(self) -> str:
         return sh(self.origin, "rev-parse", "--verify", "-q", "refs/heads/bot/rt-bump")
@@ -178,6 +179,80 @@ class TestWrite(Origin):
         with self.assertRaisesRegex(rt.Refused, "may not change"):
             rt.write(self.plan(tip, data), data, self.ctx(Api()), True)
         self.assertEqual(sh(self.origin, "branch", "--list", "bot/*"), "")
+
+
+def fix_push(**fields: Any) -> dict[str, Any]:
+    return {"kind": "push", "id": "t|fix|0", "branch": "bot/rt-bump", "tip": "a" * 40, "base_sha": "b" * 40,
+            "lease": "c" * 40, "bundle_url": FIX_URL, "bundle_sha256": "d" * 64, "bundle_bytes": 10, **fields}
+
+
+class TestFixAllowlist(TestCase):
+    """A fix job may write only the bump branch: push and open_or_update_pr of bot/rt-bump, pr_status, comment."""
+
+    def test_only_the_fix_kinds_on_the_bump_branch_are_allowed(self) -> None:
+        ctx = rt.Context(repo=REPO, default_branch="mainline", token="", mode="live", workdir=Path("/nonexistent"),
+                         api=Api(), download=lambda u, n: b"", fix=True)
+        pr = {"kind": "open_or_update_pr", "id": "t|fix|1", "branch": "bot/rt-bump", "base": "mainline", "title": "t",
+              "body": "b", "labels": ["agent-modified"]}
+        status = {"kind": "pr_status", "id": "t|fix|2", "number": 12, "branch": "bot/rt-bump", "tip": "a" * 40}
+        for action in (fix_push(), pr, status, {"kind": "comment", "id": "t|fix|3", "number": 12, "body": "hi"}):
+            with self.subTest(allowed=action["kind"]):
+                self.assertEqual(rt.validate(action, ctx)["kind"], action["kind"])
+        refused: list[tuple[dict[str, Any], str]] = [
+            ({"kind": "dispatch_workflow", "id": "t|fix|0", "workflow": "release_bump.yml", "ref": "mainline",
+              "inputs": {}}, "dispatch_workflow: a fix may do only "),
+            ({"kind": "create_tag_and_prerelease", "id": "t|fix|0", "tag": "1.2.3", "sha": "a" * 40, "title": "t",
+              "notes": "n"}, "create_tag_and_prerelease"),
+            ({k: v for k, v in fix_push().items() if k != "lease"}, "a fix push needs the lease")]
+        for branch in ("bot/release-1.2.3", "bot/rt-bump-2", "bot/other"):
+            for action in (fix_push(branch=branch), {**pr, "branch": branch}, {**status, "branch": branch}):
+                refused.append((action, f"a fix may write only bot/rt-bump, not '{branch}'"))
+        for action, error in refused:
+            with self.subTest(refused=action["kind"], branch=action.get("branch")), \
+                    self.assertRaisesRegex(rt.Refused, error):
+                rt.validate(action, ctx)
+
+
+class TestFixPush(Origin):
+    """A fix train's push: only the agent's commits on the gated bump, after the PR is labelled agent-modified."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.bump = commit(self.work, {"pyproject.toml": "y\n"}, "feat!: Require openjd-model 0.19", bot=True)
+        sh(self.work, "push", "--quiet", str(self.origin), "bot/rt-bump")
+
+    def run_push(self, api: Api) -> dict[str, Any]:
+        tip, data = self.bundle()
+        action = fix_push(tip=tip, base_sha=self.base, lease=self.bump, bundle_sha256=hashlib.sha256(data).hexdigest(),
+                          bundle_bytes=len(data))
+        (result,) = rt.execute([action], self.ctx(api, data, fix=True))
+        return result
+
+    def test_the_agents_commits_are_pushed_after_the_pr_is_labelled_agent_modified(self) -> None:
+        tip = commit(self.work, {"src.py": "b\n"}, "fix: adapt\n\nSigned-off-by: a\nAgent-Session: s1", bot=True)
+        api = Api(origin=self.origin)
+        self.assertTrue(self.run_push(api)["ok"])
+        self.assertEqual(self.remote(), tip)
+        self.assertEqual(api.labelled_at, [self.bump])
+
+    def test_a_push_the_train_cannot_trust_is_refused_unpushed_and_unlabelled(self) -> None:
+        cases: dict[str, tuple[str | None, str, str]] = {
+            "no trailer": ("fix: unsigned\n\nSigned-off-by: a", REPO, "has no Agent-Session trailer"),
+            "a trailer in the body text only": ("fix: x\n\nIt mentions Agent-Session: s1 inline.", REPO,
+                                                "has no Agent-Session trailer"),
+            "no agent commit": (None, REPO, "must add the agent's commits on top of the lease"),
+            "a fork's PR": ("fix: x\n\nAgent-Session: s1", "someone/fork", f"no open bot/rt-bump PR of {REPO}"),
+        }
+        for name, (message, head_repo, error) in cases.items():
+            with self.subTest(name):
+                sh(self.work, "reset", "--quiet", "--hard", self.bump)
+                if message:
+                    commit(self.work, {"src.py": f"{name}\n"}, message, bot=True)
+                api = Api(head_repo=head_repo, origin=self.origin)
+                result = self.run_push(api)
+                self.assertFalse(result["ok"])
+                self.assertIn(error, result["error"])
+                self.assertEqual((self.remote(), api.labelled_at), (self.bump, []))
 
 
 class TestReleaseBump(TestCase):

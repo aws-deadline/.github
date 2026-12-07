@@ -3,6 +3,8 @@
 #
 #   upstream publish --dispatch (token, wake-up only)--> this workflow in the downstream repository
 #   route -> plan (read) --bundle--> write (GITHUB_TOKEN push to bot/rt-bump) --doc--> open-pr (PR token) -> CI runs
+#   CI fails --workflow_run--> route -> fix (OIDC -> gateway phase "fix"; its handoffs pushed with GITHUB_TOKEN,
+#                                             labelled agent-modified, so CI does NOT run until a maintainer starts it)
 #   bump PR merged --push--> route -> release-bump (the repository's own Release: Bump opens the release PR)
 #   Release: Publish succeeded --workflow_run--> route -> dispatch (tokens) of the downstream repositories
 # A dispatch carries no inputs: every run recomputes from the published releases, so a duplicate or missing dispatch
@@ -24,6 +26,11 @@
 #                                              commit
 #   release-bump actions write, PRs read       the repository's own Release: Bump, unless its PR is open
 #   dispatch   no permissions; dispatch tokens release_train.yml of each dispatch_repos repository
+#   fix        contents/pull-requests write,   the gateway's fix phase, then its handoffs; the AWS role may only
+#              id-token write; role_arn        invoke the gateway. Only bot/rt-bump: the agent's Agent-Session
+#                                              commits on the gated bump, pushed with GITHUB_TOKEN after the job
+#                                              labels the PR agent-modified; never a tag, release or other branch
+#   fix-poll   as fix                          (daily) the handoffs of fix trains that outlived their run
 # The PAT-holding jobs (open-pr, dispatch) run nothing but the commit-pinned checkout of this workflow's own commit
 # and the stdlib-only script; what they act on is the caller's inputs and other jobs' outputs, parsed strictly.
 # Every job's only checkout of this repository is at job.workflow_sha.
@@ -428,3 +435,107 @@ jobs:
           RT_DISPATCH_REPOS: ${{ inputs.dispatch_repos }}
           RT_RELEASE_VERSION: ${{ needs.route.outputs.version }}
         run: python3 workflow-tooling/.github/scripts/release_train.py dispatch-children
+
+  fix:
+    name: Ask the fix agent
+    needs: route
+    if: ${{ needs.route.outputs.route == 'fix' }}
+    runs-on: ubuntu-latest
+    # The wait (at most 65 minutes) plus checkout and setup.
+    timeout-minutes: 80
+    permissions:
+      contents: write # push the fix agent's Agent-Session commits to bot/rt-bump only (GITHUB_TOKEN: no CI starts)
+      pull-requests: write # label the PR agent-modified before that push, add needs-human, and comment on it
+      id-token: write # OIDC tokens for the AWS role and the gateway
+    steps:
+      - name: Check the release-train script's source
+        env:
+          RT_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          RT_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if ! [[ "$RT_WORKFLOW_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] ||
+             ! [[ "$RT_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The job context does not name this workflow's repository and commit; the release-train script has no trusted source."
+            exit 1
+          fi
+          echo "The release-train script comes from $RT_WORKFLOW_REPOSITORY at $RT_WORKFLOW_SHA, this workflow's own commit."
+
+      - name: Check out the release-train script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: workflow-tooling
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+          submodules: false
+
+      - name: Configure AWS credentials (OIDC; may invoke the gateway only)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.role_arn }}
+          mask-aws-account-id: true
+          aws-region: ${{ vars.RELEASE_TRAIN_REGION || inputs.aws_region }}
+          role-duration-seconds: 5400
+
+      - name: Ask the gateway's fix phase and do its handoffs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RT_GATEWAY_FUNCTION: ${{ vars.RELEASE_TRAIN_GATEWAY || inputs.gateway_function }}
+          RT_GATEWAY_AUDIENCE: ${{ inputs.gateway_audience }}
+          RT_MODE: ${{ inputs.mode }}
+          RT_WAIT_MINUTES: ${{ inputs.wait_minutes }}
+          RT_FIX_PR: ${{ needs.route.outputs.pr }}
+          RT_FIX_HEAD_SHA: ${{ needs.route.outputs.head_sha }}
+          RT_FIX_RUN_ID: ${{ needs.route.outputs.run_id }}
+        run: python3 workflow-tooling/.github/scripts/release_train.py fix
+
+  fix-poll:
+    name: Poll the fix trains
+    needs: route
+    if: ${{ needs.route.outputs.fix_poll == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    permissions:
+      contents: write # push the fix agent's Agent-Session commits to bot/rt-bump only (GITHUB_TOKEN: no CI starts)
+      pull-requests: write # label the PR agent-modified before that push, add needs-human, and comment on it
+      id-token: write # OIDC tokens for the AWS role and the gateway
+    steps:
+      - name: Check the release-train script's source
+        env:
+          RT_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          RT_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if ! [[ "$RT_WORKFLOW_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] ||
+             ! [[ "$RT_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The job context does not name this workflow's repository and commit; the release-train script has no trusted source."
+            exit 1
+          fi
+          echo "The release-train script comes from $RT_WORKFLOW_REPOSITORY at $RT_WORKFLOW_SHA, this workflow's own commit."
+
+      - name: Check out the release-train script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: workflow-tooling
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+          submodules: false
+
+      - name: Configure AWS credentials (OIDC; may invoke the gateway only)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.role_arn }}
+          mask-aws-account-id: true
+          aws-region: ${{ vars.RELEASE_TRAIN_REGION || inputs.aws_region }}
+          role-duration-seconds: 5400
+
+      - name: Do the fix trains' handoffs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RT_GATEWAY_FUNCTION: ${{ vars.RELEASE_TRAIN_GATEWAY || inputs.gateway_function }}
+          RT_GATEWAY_AUDIENCE: ${{ inputs.gateway_audience }}
+          RT_MODE: ${{ inputs.mode }}
+          RT_WAIT_MINUTES: ${{ inputs.wait_minutes }}
+        run: python3 workflow-tooling/.github/scripts/release_train.py fix-poll

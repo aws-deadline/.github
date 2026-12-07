@@ -15,6 +15,19 @@
 #   release-bump        the repository's own Release: Bump (GITHUB_TOKEN)
 #   dispatch-children   the only code that sees the dispatch tokens: release_train.yml of each dispatch_repos
 #                       repository after a release
+#   fix, fix-poll       the gateway's fix phase for a failed bump-PR CI run, then the wait / report handoff loop
+#                       below; fix-poll only waits, for fix trains that outlived the run that started them
+#
+# The fix jobs' handoffs (validate, execute) are what the fix train may do, with the job's GITHUB_TOKEN:
+#   push                fetch the default branch, take the git bundle from its presigned URL, check its size and
+#                       sha256, fetch it, check the tip, that the base is on the default branch and that the diff
+#                       touches no guarded path, then push only bot/rt-bump, with an exact lease on the bump the
+#                       train gated, adding only Agent-Session commits, after labelling the PR agent-modified
+#   open_or_update_pr   update the bump PR, add the train's labels, wait until GitHub reports the pushed head
+#   pr_status           read the bump PR's state
+#   comment             a comment on the bump PR
+# Actions of one request run in order; after a failure the rest of that request is skipped. A GITHUB_TOKEN push
+# starts no workflow, so the agent's commits get no CI until a maintainer starts it.
 #
 # Nothing here checks out or executes repository code: a bundle is fetched into a bare repository and only
 # inspected with git plumbing. A token reaches git only through the environment of the one fetch or push that
@@ -50,6 +63,8 @@ ACTION_ID = re.compile(r"[A-Za-z0-9|_-]{1,200}")
 LABELS = {"agent-modified": ("d93f0b", "Contains commits written by the release train's fix agent; needs human review"),
           "needs-human": ("b60205", "The release train's fix agent could not finish; a person must complete this PR")}
 DISPATCHABLE = frozenset({"release_bump.yml"})
+# What a fix job (Context.fix) may do: the fix train writes only its bump PR's branch.
+FIX_KINDS = frozenset({"push", "open_or_update_pr", "pr_status", "comment"})
 # Release: Bump's one input (the repositories' release_bump.yml).
 BUMP_INPUTS: dict[str, frozenset[str]] = {"force_version_bump": frozenset({"", "patch", "minor", "major"})}
 # The one workflow of a downstream repository the dispatch job may start.
@@ -63,6 +78,17 @@ REPO_NAME = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,99}", re.ASCII)
 STRICT_VERSION = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}", re.ASCII)
 BRANCH_NAME = re.compile(r"(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,100}(?<![./])")
+# The gateway: a function name (resolved in the AWS role's own account and region) or a full function ARN, which
+# names its account and region (the gateway may live in another account than the role).
+GATEWAY_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+GATEWAY_ARN = re.compile(r"arn:aws[a-z-]*:lambda:([a-z]{2}(?:-[a-z]+)+-[0-9]):([0-9]{12}):function:[A-Za-z0-9_-]{1,64}"
+                         r"(?::[A-Za-z0-9$_-]{1,128})?")
+# An AWS account id as it appears in AWS CLI errors (ARNs, "account 123456789012"); redacted before printing.
+ACCOUNT_ID = re.compile(r"(?<![0-9A-Za-z])[0-9]{12}(?![0-9A-Za-z])")
+POLL_S = 20.0
+MAX_WAIT_S = 65 * 60.0
+MAX_GATEWAY_FAILURES = 3
+ID_TOKEN_ATTEMPTS = 3
 DISPATCH_ATTEMPTS = 3
 GUARDED_PREFIXES = (".github/",)
 GUARDED_FILES = frozenset({".gitmodules"})
@@ -93,6 +119,9 @@ class Context:
     download: Callable[[str, int], bytes]
     remote_url: str = ""
     sleep: Callable[[float], None] = time.sleep
+    # A fix job: only FIX_KINDS on bot/rt-bump, an agent push only of Agent-Session commits on its lease,
+    # and the PR labelled agent-modified before that push.
+    fix: bool = False
     pushed: dict[str, str] = field(default_factory=dict)
     _cloned: bool = False
 
@@ -140,6 +169,20 @@ def _number(action: dict[str, Any]) -> int:
     return value
 
 
+def _fix_phase(action: dict[str, Any]) -> None:
+    """A fix job's narrower allowlist: FIX_KINDS only, and the branch actions only for bot/rt-bump (Refused otherwise).
+    A fix job holds contents and pull-requests write, so the generic set (any bot/* branch, Release: Bump) is not
+    its to use."""
+    kind: str = str(action.get("kind"))
+    if kind not in FIX_KINDS:
+        raise Refused(f"{kind}: a fix may do only {', '.join(sorted(FIX_KINDS))}")
+    if kind in ("push", "open_or_update_pr", "pr_status") and action.get("branch") != BUMP_BRANCH:
+        raise Refused(f"{kind}: a fix may write only {BUMP_BRANCH}, not {str(action.get('branch'))[:200]!r}")
+    if kind == "push" and "lease" not in action:
+        # The agent's commits sit on the bump the train gated; without that head there is nothing to check them on.
+        raise Refused("push: a fix push needs the lease (the bump head its commits sit on)")
+
+
 def validate(action: Any, ctx: Context) -> dict[str, Any]:
     """The action if this script may perform it in this repository; Refused otherwise."""
     if not isinstance(action, dict):
@@ -149,6 +192,8 @@ def validate(action: Any, ctx: Context) -> dict[str, Any]:
         raise Refused(f"unknown action kind {kind!r}")
     if not isinstance(action.get("id"), str) or not ACTION_ID.fullmatch(action["id"]):
         raise Refused(f"{kind}: bad action id")
+    if ctx.fix:
+        _fix_phase(action)
     if kind == "push":
         _bot(action)
         _sha(action, "tip")
@@ -291,18 +336,51 @@ def do_push(action: dict[str, Any], ctx: Context) -> dict[str, Any]:
     if problems:
         raise Refused(f"push: refusing {branch}: {'; '.join(problems)}")
     lease: str = str(action.get("lease") or "")
+    if ctx.fix:
+        _agent_commits_only(ctx, lease, tip)
     ref: str = f"refs/heads/{branch}"
     remote: str = _remote_head(ctx, ref)
     pushed: bool = remote != tip
     if pushed and lease and remote != lease:
         # A fix train's commits sit on the bump it gated (the lease): a branch rebuilt since is not replaced.
         raise Refused(f"push: {branch} is at {remote[:12] or '(absent)'}, not the lease {lease[:12]}")
+    if pushed and ctx.fix:
+        # Labelled before the agent's commits land: the CI run they cause, and every route after it, see an
+        # agent-modified PR (no PR token, no second fix). The push itself is this job's GITHUB_TOKEN's.
+        _label_bump_pr_agent_modified(ctx)
     if pushed:
         # Exact lease on what the branch holds now (absent, or an earlier train's push): nothing else is replaced.
         git(ctx.git_dir, "push", "--porcelain", "--no-verify", "--no-follow-tags", f"--force-with-lease={ref}:{remote}",
             ctx.remote_url, f"{tip}:{ref}", token=ctx.token)
     ctx.pushed[branch] = tip
     return {"branch": branch, "sha": tip, "pushed": pushed}
+
+
+def _agent_commits_only(ctx: Context, lease: str, tip: str) -> None:
+    """A fix push adds only the agent's commits, each with an Agent-Session trailer, on top of the lease (the bump the
+    train gated; base..lease is the train's own bump, which carries none)."""
+    if not lease or lease == tip or not _ancestor(ctx, lease, tip):
+        raise Refused(f"push: a fix push must add the agent's commits on top of the lease {lease[:12] or '(none)'}")
+    log: str = git(ctx.git_dir, "log", "--format=%H%x1f%(trailers:key=Agent-Session,valueonly)%x1e",
+                   f"{lease}..{tip}").stdout
+    for record in filter(None, (r.strip("\n") for r in log.split("\x1e"))):
+        sha, trailer = (record.split("\x1f", 1) + [""])[:2]
+        if not trailer.strip():
+            raise Refused(f"push: commit {sha[:12]} has no Agent-Session trailer "
+                          "(a fix pushes only the agent's commits)")
+
+
+def _label_bump_pr_agent_modified(ctx: Context) -> None:
+    query: str = urllib.parse.urlencode({"head": f"{ctx.owner}:{BUMP_BRANCH}", "state": "open"})
+    found: Any = ctx.api("GET", f"/repos/{ctx.repo}/pulls?{query}")
+    own: list[dict[str, Any]] = [p for p in found if isinstance(p, dict)
+                                 and (p.get("head") or {}).get("ref") == BUMP_BRANCH
+                                 and ((p.get("head") or {}).get("repo") or {}).get("full_name") == ctx.repo] \
+        if isinstance(found, list) else []
+    if not own:
+        raise Refused(f"push: no open {BUMP_BRANCH} PR of {ctx.repo} to label agent-modified; nothing is pushed")
+    _ensure_label("agent-modified", ctx)
+    ctx.api("POST", f"/repos/{ctx.repo}/issues/{own[0]['number']}/labels", {"labels": ["agent-modified"]})
 
 
 def _pr_out(pr: dict[str, Any]) -> dict[str, Any]:
@@ -374,6 +452,8 @@ def do_pr_status(action: dict[str, Any], ctx: Context) -> dict[str, Any]:
 def do_comment(action: dict[str, Any], ctx: Context) -> dict[str, Any]:
     pr: dict[str, Any] = ctx.api("GET", f"/repos/{ctx.repo}/pulls/{action['number']}")
     _own_bot_pr(pr, ctx)
+    if ctx.fix and pr["head"]["ref"] != BUMP_BRANCH:
+        raise Refused(f"comment: PR #{action['number']} is from {pr['head']['ref']}, not {BUMP_BRANCH}")
     made: dict[str, Any] = ctx.api("POST", f"/repos/{ctx.repo}/issues/{action['number']}/comments",
                                    {"body": action["body"]})
     return {"url": str(made.get("html_url", ""))}
@@ -436,6 +516,182 @@ def download(url: str, limit: int) -> bytes:
     with urllib.request.urlopen(url, timeout=60) as resp:  # noqa: S310 - an https S3 URL (validate())
         data: bytes = resp.read(limit + 1)
     return data
+
+
+class GatewayError(Exception):
+    pass
+
+
+def id_token(audience: str, sleep: Callable[[float], None] = time.sleep) -> str:
+    """A fresh OIDC ID token for the gateway. The runner's token service sometimes answers 5xx or drops the
+    connection: that is retried, and a token that still does not arrive is a GatewayError, which the wait loop
+    retries like a failed gateway call (and which ends the run with an error, not a traceback)."""
+    url: str = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+    sep: str = "&" if "?" in url else "?"
+    req = urllib.request.Request(f"{url}{sep}audience={urllib.parse.quote(audience)}", headers={
+        "Authorization": f"bearer {os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}"})
+    reason: str = ""
+    for attempt in range(1, ID_TOKEN_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 - the runner's token service
+                value: str = json.loads(resp.read())["value"]
+        except urllib.error.HTTPError as e:
+            if e.code < 500:
+                raise GatewayError(f"no OIDC ID token: HTTP {e.code}") from None
+            reason = f"HTTP {e.code}"
+        except (urllib.error.URLError, TimeoutError) as e:
+            reason = type(e).__name__
+        else:
+            print(f"::add-mask::{value}")
+            return value
+        if attempt < ID_TOKEN_ATTEMPTS:
+            sleep(2.0 * attempt)
+    raise GatewayError(f"no OIDC ID token after {ID_TOKEN_ATTEMPTS} attempts: {reason}")
+
+
+def redact_account_ids(text: str) -> str:
+    """Text from AWS for the public log, with every account id replaced. ::add-mask:: hides only the accounts
+    this job registered (the role's, via configure-aws-credentials, and the gateway's, via mask_gateway), not
+    any other account an AWS error may name."""
+    return ACCOUNT_ID.sub("***", text)
+
+
+def mask_gateway(function: str) -> None:
+    """Mask a gateway ARN and its account id for the rest of the job (including the dispatch step's env). The
+    run step's own env is masked by configure-aws-credentials when the gateway is in the role's account."""
+    arn = GATEWAY_ARN.fullmatch(function)
+    if arn:
+        print(f"::add-mask::{function}")
+        print(f"::add-mask::{arn.group(2)}")
+
+
+def gateway_target(function: str) -> list[str]:
+    """The AWS CLI arguments that name the gateway: an ARN is invoked in the region it names, a bare name in the
+    region the job's AWS credentials were configured for."""
+    arn = GATEWAY_ARN.fullmatch(function)
+    if arn:
+        return ["--function-name", function, "--region", arn.group(1)]
+    if GATEWAY_NAME.fullmatch(function):
+        return ["--function-name", function]
+    raise GatewayError(f"the gateway must be a Lambda function name or ARN, not {function[:200]!r}")
+
+
+def invoke(function: str, payload: dict[str, Any], workdir: Path) -> dict[str, Any]:
+    """Invoke the gateway with the AWS CLI; the payload (it holds an ID token) stays in a private file."""
+    target: list[str] = gateway_target(function)
+    src: Path = workdir / "gateway-in.json"
+    out: Path = workdir / "gateway-out.json"
+    fd: int = os.open(src, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(payload, f)
+    try:
+        proc = subprocess.run(["aws", "lambda", "invoke", *target, "--cli-binary-format",
+                               "raw-in-base64-out", "--payload", f"fileb://{src}", str(out)],
+                              capture_output=True, text=True, check=False, timeout=120)
+    finally:
+        src.unlink(missing_ok=True)
+    if proc.returncode != 0:
+        raise GatewayError(f"aws lambda invoke failed: {redact_account_ids(proc.stderr.strip())[-500:]}")
+    meta: dict[str, Any] = json.loads(proc.stdout or "{}")
+    reply: dict[str, Any] = json.loads(out.read_text() or "{}")
+    out.unlink(missing_ok=True)
+    if meta.get("FunctionError"):
+        refusal: str = redact_account_ids(str(reply.get("errorMessage", "error")))
+        raise GatewayError(f"the gateway refused: {refusal[:500]}")
+    return reply
+
+
+def _summary(plan: dict[str, Any], results: list[dict[str, Any]]) -> str:
+    lines: list[str] = ["## Release train", "", f"Mode: `{plan.get('mode', '')}`; node: `{plan.get('node', '')}`", ""]
+    if plan.get("started"):
+        lines += [f"Started: {', '.join(f'`{s}`' for s in plan['started'])}", ""]
+    if plan.get("deferred"):
+        lines += [f"Deferred (a train is open): {', '.join(f'`{s}`' for s in plan['deferred'].values())}", ""]
+    for note in plan.get("notes", []):
+        lines.append(f"- {note}")
+    if results:
+        lines += ["", "| action | result |", "| --- | --- |"]
+        kinds: dict[str, str] = {str(a.get("id")): str(a.get("kind")) for a in plan.get("actions", [])}
+        for r in results:
+            what: str = "ok" if r["ok"] else f"failed: {r.get('error', '')}"
+            lines.append(f"| {kinds.get(r['id'], '?')} `{r['id']}` | {what.replace('|', '/')} |")
+    else:
+        lines += ["", "Nothing to do."]
+    return "\n".join(lines) + "\n"
+
+
+@dataclass
+class Conversation:
+    """What one run did: the gateway's first reply, every action result, and why it stopped."""
+
+    plan: dict[str, Any]
+    results: list[dict[str, Any]] = field(default_factory=list)
+    replies: list[dict[str, Any]] = field(default_factory=list)
+    waits: int = 0
+    ended: str = ""
+    failed: bool = False
+
+
+def _mask_urls(plan: dict[str, Any]) -> None:
+    for action in plan.get("actions", []):
+        if isinstance(action, dict) and isinstance(action.get("bundle_url"), str):
+            print(f"::add-mask::{action['bundle_url']}")
+
+
+def converse(ctx: Context, call: Callable[[dict[str, Any]], dict[str, Any]], *, first: dict[str, Any], wait_s: float,
+             poll_s: float = POLL_S, now: Callable[[], float] = time.monotonic,
+             sleep: Callable[[float], None] = time.sleep) -> Conversation:
+    """Ask, act, report, then wait for the next handoff while the gateway says a train here is busy.
+
+    `first` is the opening request ({"phase": "fix"} or {"phase": "wait"}); `call` sends one payload to the gateway
+    (the ID token is added by the caller). GatewayError from the first request or a report propagates; during the
+    wait, MAX_GATEWAY_FAILURES failures in a row end it."""
+    deadline: float = now() + max(0.0, min(wait_s, MAX_WAIT_S))
+    # The gateway's wait phase reads these weekly fields; the train decides the weekly release itself (rt_weekly.py),
+    # so they are always empty.
+    weekly: dict[str, str] = {"schedule": "", "weekly_enabled": ""}
+    plan: dict[str, Any] = call(first)
+    conv: Conversation = Conversation(plan=plan)
+    after: str = ""
+    # A fix reply names the train it started (or found): until that train has a ledger, the gateway counts it busy
+    # only while the run names it in `advanced`, so the first wait already carries it.
+    advanced: list[str] = [str(plan["train_id"])] if isinstance(plan.get("train_id"), str) and plan["train_id"] else []
+    failures: int = 0
+    while True:
+        _mask_urls(plan)
+        actions: list[Any] = list(plan.get("actions", []))
+        results: list[dict[str, Any]] = execute(actions, ctx)
+        conv.results += results
+        moved: bool = False
+        if results:
+            reply: dict[str, Any] = call({"phase": "report", "results": results})
+            conv.replies.append(reply)
+            moved = bool(reply.get("advanced"))
+            if moved:
+                # Only a report that moved a train dates the gates it answered; a pr_status read moves nothing.
+                after = str(reply.get("at") or after)
+            advanced = list(dict.fromkeys([*advanced, *[str(t) for t in reply.get("advanced", [])]]))
+        # The plan's busy predates this report: a train it just advanced is asked about again before the run ends.
+        busy: bool = bool((plan.get("wait") or {}).get("busy")) or moved
+        if not busy:
+            conv.ended = "nothing to wait for"
+            break
+        if now() + poll_s > deadline:
+            conv.ended = f"the wait limit was reached ({(plan.get('wait') or {}).get('reason') or 'busy'}); " \
+                         "the next event or the daily run picks it up"
+            break
+        sleep(poll_s)
+        conv.waits += 1
+        try:
+            plan = call({"phase": "wait", "mode": ctx.mode, "after": after, "advanced": advanced[-50:], **weekly})
+            failures = 0
+        except GatewayError as e:
+            failures += 1
+            if failures >= MAX_GATEWAY_FAILURES:
+                conv.ended, conv.failed = f"the gateway failed {failures} times while waiting: {e}", True
+                break
+            plan = {"actions": [], "wait": {"busy": True}}
+    return conv
 
 
 def write_output(name: str, value: str) -> None:
@@ -526,6 +782,7 @@ OPEN_PR_KEYS: tuple[str, ...] = ("action", "repo", "head", "head_sha", "base", "
 PLAN_KEYS: tuple[str, ...] = ("kind", "action", "branch", "base_sha", "tip", "lease", "number", "title", "body",
                               "comment", "bundle_sha256", "bundle_bytes")
 COMMENT_MARKER = re.compile(r"<!-- release-train: [^\n]{1,300}? -->")
+POSITIVE_INT = re.compile(r"[1-9][0-9]{0,11}")
 
 
 class OpenPrInputError(ValueError):
@@ -860,6 +1117,94 @@ def run_write() -> int:
     return 0
 
 
+def fix_request(mode: str, pr: str, head_sha: str, run_id: str) -> dict[str, Any]:
+    """The gateway's fix request: identifiers only (the gateway re-reads and re-checks everything itself)."""
+    if mode not in MODES:
+        raise Refused(f"fix: unknown mode {mode!r}")
+    if not POSITIVE_INT.fullmatch(pr) or not POSITIVE_INT.fullmatch(run_id) or not SHA.fullmatch(head_sha):
+        raise Refused("fix: the route names no PR number, head commit and CI run id")
+    return {"phase": "fix", "mode": mode, "pr": int(pr), "head_sha": head_sha, "ci_run_id": int(run_id)}
+
+
+def fix_notice(conv: Conversation) -> str:
+    """The job annotation for a fix the gateway refused (its PR or CI run did not check out): a notice, since the
+    job did what it should; a malformed request or a refused token raises GatewayError instead and fails the job."""
+    if str(conv.plan.get("status", "")) != "refused":
+        return ""
+    return f"::notice::fix refused: {str(conv.plan.get('reason') or 'no reason given')[:500]}"
+
+
+def _run_fix(first_of: Callable[[str], dict[str, Any]]) -> int:
+    mask_gateway(os.environ.get("RT_GATEWAY_FUNCTION", ""))
+    mode: str = os.environ.get("RT_MODE", "")
+    try:
+        first: dict[str, Any] = first_of(mode)
+    except Refused as e:
+        print(f"::error::{e}")
+        return 1
+    repo: str = os.environ["GITHUB_REPOSITORY"]
+    token: str = os.environ["GITHUB_TOKEN"]
+    function: str = os.environ["RT_GATEWAY_FUNCTION"]
+    audience: str = os.environ["RT_GATEWAY_AUDIENCE"]
+    api: Callable[..., Any] = github_api(token, os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+    default_branch: str = str(api("GET", f"/repos/{repo}")["default_branch"])
+    if os.environ.get("GITHUB_REF") != f"refs/heads/{default_branch}":
+        print(f"::error::the release train runs only on the default branch {default_branch}")
+        return 1
+    try:
+        wait_s: float = float(os.environ.get("RT_WAIT_MINUTES") or "60") * 60.0
+    except ValueError:
+        wait_s = 3600.0
+    with tempfile.TemporaryDirectory(prefix="release-train-", dir=os.environ.get("RUNNER_TEMP")) as tmp:
+        workdir: Path = Path(tmp)
+
+        def call(payload: dict[str, Any]) -> dict[str, Any]:
+            return invoke(function, {**payload, "id_token": id_token(audience)}, workdir)
+
+        # fix=True: only the fix allowlist (FIX_KINDS on bot/rt-bump), pushed with this job's GITHUB_TOKEN.
+        ctx: Context = Context(repo=repo, default_branch=default_branch, token=token, mode=mode, workdir=workdir,
+                               api=api, download=download, fix=True)
+        try:
+            conv: Conversation = converse(ctx, call, first=first, wait_s=wait_s)
+        except GatewayError as e:
+            print(f"::error::{e}")
+            return 1
+    status: str = str(conv.plan.get("status", ""))
+    reason: str = str(conv.plan.get("reason", ""))
+    text: str = _summary(conv.plan, conv.results)
+    text += f"\nFix train: {status or 'polled'}{': ' + reason if reason else ''}. Waited {conv.waits} time(s); {conv.ended}.\n"
+    print(text)
+    summary_path: str = os.environ.get("GITHUB_STEP_SUMMARY", "")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as f:
+            f.write(text)
+    notice: str = fix_notice(conv)
+    if notice:
+        print(notice)
+    for r in conv.results:
+        if not r["ok"]:
+            print(f"::warning::{r['id']}: {r.get('error', '')}")
+    if conv.failed:
+        print(f"::warning::{conv.ended}")
+    return 0
+
+
+def run_fix() -> int:
+    """The fix job: a failed CI run of the bump PR, to the gateway's fix phase, then the handoff loop."""
+    return _run_fix(lambda mode: fix_request(mode, os.environ.get("RT_FIX_PR", ""),
+                                             os.environ.get("RT_FIX_HEAD_SHA", ""), os.environ.get("RT_FIX_RUN_ID", "")))
+
+
+def run_fix_poll() -> int:
+    """The fix-poll job (daily): the handoffs of fix trains that outlived the run that started them."""
+    def first(mode: str) -> dict[str, Any]:
+        if mode not in MODES:
+            raise Refused(f"fix-poll: unknown mode {mode!r}")
+        return {"phase": "wait", "mode": mode, "after": "", "advanced": [], "schedule": "", "weekly_enabled": ""}
+
+    return _run_fix(first)
+
+
 def dispatch_children(repos: frozenset[str], package: str, version: str, tokens: dict[str, str],
                       api_for: Callable[[str], Callable[..., Any]],
                       sleep: Callable[[float], None] = time.sleep) -> list[dict[str, Any]]:
@@ -953,7 +1298,7 @@ def run_route() -> int:
 
 
 GH_COMMANDS: dict[str, Callable[[], int]] = {
-    "route": run_route, "write": run_write, "open-pr": run_open_pr,
+    "route": run_route, "write": run_write, "open-pr": run_open_pr, "fix": run_fix, "fix-poll": run_fix_poll,
     "dispatch-children": run_dispatch_children, "release-bump": run_release_bump}
 
 

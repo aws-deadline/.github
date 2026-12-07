@@ -28,7 +28,7 @@ class TestWorkflow(TestCase):
             "route": {"contents": "read", "pull-requests": "read"},
             "plan": {"contents": "read", "pull-requests": "read"},
             "write": rw, "open-pr": "{}", "release-bump": {"actions": "write", "pull-requests": "read"},
-            "dispatch": "{}"}
+            "dispatch": "{}", "fix": {**rw, "id-token": "write"}, "fix-poll": {**rw, "id-token": "write"}}
         self.assertEqual(GH.jobs(), list(expected))
         for job, want in expected.items():
             with self.subTest(job=job):
@@ -74,6 +74,18 @@ class TestWorkflow(TestCase):
                                  f"python3 workflow-tooling/.github/scripts/release_train.py {command}")
                 for forbidden in ("github.token", "aws-actions/", "pip install", "vars.", "role_arn", "id-token"):
                     self.assertNotIn(forbidden, body)
+
+    def test_the_fix_jobs_push_with_the_jobs_github_token_and_hold_only_the_role(self) -> None:
+        for job in ("fix", "fix-poll"):
+            with self.subTest(job=job):
+                body = _body(GH.job(job))
+                self.assertIn("GITHUB_TOKEN: ${{ github.token }}", body)
+                self.assertEqual(set(re.findall(r"secrets\.[A-Za-z0-9_]+", body)), {"secrets.role_arn"})
+                step = GH.step(job, "Configure AWS credentials (OIDC; may invoke the gateway only)")
+                self.assertEqual(_scalar(_children(step["with"])["mask-aws-account-id"]), "true")
+        for job in set(GH.jobs()) - {"fix", "fix-poll"}:
+            with self.subTest(job=job):
+                self.assertNotIn("id-token", _body(GH.job(job)))
 
 
 if __name__ == "__main__":
