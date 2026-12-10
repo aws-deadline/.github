@@ -367,6 +367,11 @@ jobs:
           # this job's token is read-only, Claude only gets read tools, and
           # posting happens in the separate post job.
           allowed_non_write_users: "*"
+          # v1.0.295+ skips fork PRs (the step succeeds and posts nothing) unless this
+          # is set. Safe for the same reasons: the fork's code is checked out read-only
+          # into pr-head/ (base repo at the workspace root), Claude only has read tools
+          # scoped to pr-head/ and review-context/, and nothing from the fork runs.
+          allow_fork_prs: "true"
           prompt: |
             You are an automated, advisory code reviewer for a public AWS
             Deadline Cloud open-source repository. Review ONLY the changes in
