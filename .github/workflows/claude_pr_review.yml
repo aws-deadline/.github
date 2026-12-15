@@ -24,10 +24,13 @@ concurrency:
   group: claude-pr-review-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: true
 
-# Least privilege. The reusable workflow re-declares the same scopes on its job;
-# these are the ceiling for the called workflow.
+# Least privilege; these are the ceiling for the called workflow. Its resolve
+# and review jobs (review runs the model) pin read-only tokens; only
+# the start and post jobs, which run no model and no PR code, inherit the write
+# scopes. contents: write (instead of read) lets post resolve review threads
+# the review judges addressed: GitHub requires it for resolveReviewThread.
 permissions:
-  contents: read
+  contents: write
   pull-requests: write
   issues: write
   id-token: write
@@ -43,7 +46,7 @@ jobs:
     if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request' }}
     uses: aws-deadline/.github/.github/workflows/reusable_claude_pr_review.yml@mainline
     permissions:
-      contents: read
+      contents: write
       pull-requests: write
       issues: write
       id-token: write
