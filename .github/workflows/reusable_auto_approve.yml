@@ -1,0 +1,178 @@
+# Reusable auto-approve workflow.
+#
+# The central place for PR approvals that need no human review. Repos call it
+# from a thin stub that runs on `pull_request` (see auto_approve.yml in each
+# repo), so new kinds of auto-approval can be added here as additional jobs
+# without editing every repo.
+#
+# Current auto-approvals:
+#   - dependabot: approves PRs made only of Dependabot's own commits and, by
+#     default, enables auto-merge so GitHub merges them once the branch's
+#     required checks and reviews pass. The bot's approval cannot satisfy a
+#     code-owner review, so a PR touching CODEOWNERS-owned files still waits
+#     for a code owner; exempt files (e.g. requirements files) in CODEOWNERS to
+#     let those merge unattended.
+#
+# To add a new kind of auto-approval: add a job below, gated behind a new
+# `workflow_call` input and on the PR author, declaring only the permissions it
+# needs. Callers must grant at least the union of what the jobs declare.
+#
+# Callers grant, least privilege:
+#   contents: write       enable auto-merge (only the dependabot-auto-merge job
+#                         declares it; it runs nothing but `gh pr merge`)
+#   pull-requests: write  approve the PR
+#
+# Call this only from a `pull_request` trigger. Never `pull_request_target` or
+# `workflow_run`: those run with write access on fork PRs. The jobs also check
+# `github.event_name`, so a caller with the wrong trigger approves nothing.
+#
+# Merges made with GITHUB_TOKEN do not trigger other workflows, so `push`
+# workflows on the default branch do not run for auto-merged commits.
+# Scheduled workflows still cover them.
+name: "Auto Approve"
+
+on:
+  workflow_call:
+    inputs:
+      dependabot:
+        description: "Approve Dependabot PRs."
+        required: false
+        type: boolean
+        default: true
+      dependabot-auto-merge:
+        description: >-
+          Enable auto-merge on approved Dependabot PRs, so GitHub merges them
+          once every required check passes. Requires the repo setting "Allow
+          auto-merge" and `contents: write` from the caller.
+        required: false
+        type: boolean
+        default: true
+      dependabot-skip-major:
+        description: >-
+          Leave major version bumps for a human to merge. They are still
+          approved; auto-merge is just not enabled.
+        required: false
+        type: boolean
+        default: false
+      merge-method:
+        description: "How auto-merge merges the PR. One of: squash, rebase, merge."
+        required: false
+        type: string
+        default: squash
+
+permissions: {}
+
+jobs:
+  dependabot:
+    name: Dependabot approve
+    # A cheap pre-filter only. When a person pushes onto a Dependabot branch,
+    # GitHub can still create a run whose actor is dependabot[bot], so the
+    # "Check the PR is only Dependabot's" step is what keeps human commits out.
+    if: >- # zizmor: ignore[bot-conditions] -- pre-filter only; commits are verified in a step below
+      inputs.dependabot
+      && github.event_name == 'pull_request'
+      && github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write # approve the PR
+    outputs:
+      approved: ${{ steps.approve.outputs.approved }}
+      update-type: ${{ steps.metadata.outputs.update-type }}
+    steps:
+      - name: Check the PR is only Dependabot's
+        id: check
+        # Every commit must be authored by dependabot[bot], committed by
+        # web-flow and carry a GitHub-verified signature. Dependabot's own
+        # commits always do; a person's commit, including a merge from the base
+        # branch, never does, and setting a commit's author email cannot fake
+        # the signature. The head must also still be the commit this event is
+        # for, so a later push cannot ride on this run.
+        run: |
+          current_head=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha)
+          if [ "$current_head" != "$HEAD_SHA" ]; then
+            echo "::notice::PR head moved from $HEAD_SHA to $current_head; the newer run handles it."
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          others=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/commits" --jq '
+            .[] | select(
+              .author.login != "dependabot[bot]"
+              or .committer.login != "web-flow"
+              or (.commit.verification.verified | not)
+            ) | .sha')
+          if [ -n "$others" ]; then
+            echo "::notice::Not approving: the PR has commits that are not Dependabot's: $(echo "$others" | tr '\n' ' ')"
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "eligible=true" >> "$GITHUB_OUTPUT"
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Dependabot metadata
+        id: metadata
+        if: steps.check.outputs.eligible == 'true'
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: "${{ secrets.GITHUB_TOKEN }}"
+
+      - name: Approve the PR
+        id: approve
+        if: steps.check.outputs.eligible == 'true'
+        # The review is pinned to the checked commit, so it cannot count for a
+        # commit pushed after the check.
+        run: |
+          # shellcheck disable=SC2016  # $ENV.HEAD_SHA is a jq variable
+          already=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/reviews" --jq '
+            .[] | select(
+              .user.login == "github-actions[bot]"
+              and .state == "APPROVED"
+              and .commit_id == $ENV.HEAD_SHA
+            ) | .id')
+          if [ -z "$already" ]; then
+            gh api -X POST "repos/$REPO/pulls/$PR_NUMBER/reviews" \
+              -f event=APPROVE -f commit_id="$HEAD_SHA" --silent
+          fi
+          echo "approved=true" >> "$GITHUB_OUTPUT"
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dependabot-auto-merge:
+    name: Dependabot auto-merge
+    needs: dependabot
+    # With dependabot-skip-major, an unknown update type counts as major.
+    if: >-
+      needs.dependabot.outputs.approved == 'true'
+      && inputs.dependabot-auto-merge
+      && (!inputs.dependabot-skip-major
+          || (needs.dependabot.outputs.update-type != ''
+              && needs.dependabot.outputs.update-type != 'version-update:semver-major'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # enable auto-merge
+      pull-requests: write # enable auto-merge
+    steps:
+      - name: Enable auto-merge
+        # --auto hands the merge to GitHub, which waits for the branch's
+        # required checks and reviews, including any code-owner review the
+        # bot's approval cannot satisfy. If they are already satisfied, gh
+        # merges immediately. --match-head-commit refuses if the PR moved past
+        # the commit that was checked and approved.
+        run: |
+          case "$MERGE_METHOD" in
+            squash|rebase|merge) ;;
+            *) echo "::error::merge-method must be squash, rebase or merge, got '$MERGE_METHOD'"; exit 1 ;;
+          esac
+          gh pr merge --auto "--$MERGE_METHOD" --match-head-commit "$HEAD_SHA" "$PR_URL"
+        env:
+          MERGE_METHOD: ${{ inputs.merge-method }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
