@@ -19,8 +19,19 @@
 #
 # Callers grant, least privilege:
 #   contents: write       enable auto-merge (only the dependabot-auto-merge job
-#                         declares it; it runs nothing but `gh pr merge`)
+#                         declares it; it runs nothing but `gh` reads and
+#                         `gh pr merge`)
 #   pull-requests: write  approve the PR
+#   issues: read          read the PR timeline to see who pushed to the branch
+#
+# Repo (or org) settings the caller's repo needs:
+#   - "Allow GitHub Actions to create and approve pull requests", or the
+#     approval is rejected with HTTP 422.
+#   - "Allow auto-merge", for dependabot-auto-merge.
+#   - Required status checks on the base branch that run its CI. Auto-merge
+#     waits only for required checks, so dependabot-auto-merge refuses to turn
+#     on when the base branch requires none besides DCO, Semantic PR and
+#     security scanners (zizmor, CodeQL), which test nothing.
 #
 # Call this only from a `pull_request` trigger. Never `pull_request_target` or
 # `workflow_run`: those run with write access on fork PRs. The jobs also check
@@ -42,8 +53,10 @@ on:
       dependabot-auto-merge:
         description: >-
           Enable auto-merge on approved Dependabot PRs, so GitHub merges them
-          once every required check passes. Requires the repo setting "Allow
-          auto-merge" and `contents: write` from the caller.
+          once the base branch's required checks and reviews pass. Requires the
+          repo setting "Allow auto-merge", `contents: write` from the caller,
+          and required status checks that run the repo's CI; without them it
+          only approves.
         required: false
         type: boolean
         default: true
@@ -76,37 +89,61 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write # approve the PR
+      issues: read # read the PR timeline
     outputs:
       approved: ${{ steps.approve.outputs.approved }}
+      foreign: ${{ steps.check.outputs.foreign }}
       update-type: ${{ steps.metadata.outputs.update-type }}
     steps:
       - name: Check the PR is only Dependabot's
         id: check
-        # Every commit must be authored by dependabot[bot], committed by
-        # web-flow and carry a GitHub-verified signature. Dependabot's own
-        # commits always do; a person's commit, including a merge from the base
-        # branch, never does, and setting a commit's author email cannot fake
-        # the signature. The head must also still be the commit this event is
-        # for, so a later push cannot ride on this run.
+        # Dependabot PRs are always one commit, which Dependabot rebases and
+        # force-pushes itself. Require exactly that:
+        #   - the head is still the commit this event is for, so a later push
+        #     cannot ride on this run;
+        #   - the PR has exactly one commit, with one parent, authored by
+        #     dependabot[bot], committed by web-flow and GitHub-signed. A
+        #     person's commit, including a merge from the base branch, never
+        #     is, and a custom author email cannot fake the signature. Checking
+        #     the count also keeps the 250-commit API limit from hiding commits;
+        #   - nobody but dependabot[bot] has force-pushed the branch, so a
+        #     person cannot replay an old, rejected Dependabot commit.
+        # `foreign=true` marks PRs a person has pushed to, so auto-merge can be
+        # turned off for them.
         run: |
-          current_head=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha)
+          ineligible() {
+            echo "::notice::Not approving: $1"
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            echo "foreign=$2" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          read -r current_head commit_count < <(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '"\(.head.sha) \(.commits)"')
           if [ "$current_head" != "$HEAD_SHA" ]; then
-            echo "::notice::PR head moved from $HEAD_SHA to $current_head; the newer run handles it."
-            echo "eligible=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            ineligible "PR head moved from $HEAD_SHA to $current_head; the newer run handles it." false
           fi
-          others=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/commits" --jq '
-            .[] | select(
-              .author.login != "dependabot[bot]"
-              or .committer.login != "web-flow"
-              or (.commit.verification.verified | not)
-            ) | .sha')
-          if [ -n "$others" ]; then
-            echo "::notice::Not approving: the PR has commits that are not Dependabot's: $(echo "$others" | tr '\n' ' ')"
-            echo "eligible=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [ "$commit_count" != 1 ]; then
+            ineligible "the PR has $commit_count commits; Dependabot PRs have one." true
+          fi
+          # shellcheck disable=SC2016  # $ENV.HEAD_SHA is a jq variable
+          commit_ok=$(gh api "repos/$REPO/pulls/$PR_NUMBER/commits" --jq '
+            length == 1 and (.[0] | (
+              .sha == $ENV.HEAD_SHA
+              and (.parents | length) == 1
+              and .author.login == "dependabot[bot]"
+              and .committer.login == "web-flow"
+              and .commit.verification.verified
+            ))')
+          if [ "$commit_ok" != true ]; then
+            ineligible "commit $HEAD_SHA is not a signed Dependabot commit." true
+          fi
+          pushers=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/timeline" --jq '
+            .[] | select(.event == "head_ref_force_pushed" and .actor.login != "dependabot[bot]")
+                | .actor.login')
+          if [ -n "$pushers" ]; then
+            ineligible "the branch was force-pushed by $(echo "$pushers" | sort -u | tr '\n' ' ')" true
           fi
           echo "eligible=true" >> "$GITHUB_OUTPUT"
+          echo "foreign=false" >> "$GITHUB_OUTPUT"
         env:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -159,7 +196,36 @@ jobs:
       contents: write # enable auto-merge
       pull-requests: write # enable auto-merge
     steps:
+      - name: Check the base branch requires CI
+        id: required-checks
+        # Auto-merge waits only for required checks. With none, gh merges as
+        # soon as the approval lands, before CI finishes. DCO, Semantic PR and
+        # the security scanners (zizmor, CodeQL) test nothing, so they do not
+        # count. Checks
+        # come from rulesets and from classic branch protection; if neither can
+        # be read, auto-merge stays off.
+        run: |
+          from_rulesets=$(gh api --paginate "repos/$REPO/rules/branches/$BASE_REF" --jq '
+            [.[] | select(.type == "required_status_checks")
+                 | .parameters.required_status_checks[].context
+                 | select(test("^(DCO|Semantic PR)$|^(Scan|Analysis) / |zizmor|CodeQL|Analyze"; "i") | not)] | length' \
+            | awk '{ n += $1 } END { print n + 0 }') || from_rulesets=0
+          from_protection=$(gh api "repos/$REPO/branches/$BASE_REF" --jq '
+            [(.protection.required_status_checks.contexts // [])[]
+             | select(test("^(DCO|Semantic PR)$|^(Scan|Analysis) / |zizmor|CodeQL|Analyze"; "i") | not)] | length') || from_protection=0
+          if [ "$((from_rulesets + from_protection))" -eq 0 ]; then
+            echo "::warning::Not enabling auto-merge: $BASE_REF requires no status checks that run CI (DCO, Semantic PR, zizmor and CodeQL do not count), so it would merge before CI finishes. The PR is approved; mark the repo's CI checks as required to auto-merge."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        env:
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Enable auto-merge
+        if: steps.required-checks.outputs.ok == 'true'
         # --auto hands the merge to GitHub, which waits for the branch's
         # required checks and reviews, including any code-owner review the
         # bot's approval cannot satisfy. If they are already satisfied, gh
@@ -174,5 +240,28 @@ jobs:
         env:
           MERGE_METHOD: ${{ inputs.merge-method }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dependabot-disable-auto-merge:
+    name: Dependabot disable auto-merge
+    needs: dependabot
+    # GitHub keeps auto-merge on after a push by someone with write access, so
+    # an earlier run's auto-merge would otherwise fire as soon as anyone
+    # approves the person's commits.
+    if: needs.dependabot.outputs.foreign == 'true' && inputs.dependabot-auto-merge
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # disable auto-merge
+      pull-requests: write # disable auto-merge
+    steps:
+      - name: Disable auto-merge
+        run: |
+          enabled=$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')
+          if [ "$enabled" = true ]; then
+            gh pr merge --disable-auto "$PR_URL"
+            echo "::notice::Disabled auto-merge: the PR has commits that are not Dependabot's."
+          fi
+        env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
