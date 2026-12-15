@@ -78,14 +78,14 @@ permissions: {}
 jobs:
   dependabot:
     name: Dependabot approve
-    # A cheap pre-filter only. When a person pushes onto a Dependabot branch,
-    # GitHub can still create a run whose actor is dependabot[bot], so the
-    # "Check the PR is only Dependabot's" step is what keeps human commits out.
-    if: >- # zizmor: ignore[bot-conditions] -- pre-filter only; commits are verified in a step below
+    # Runs on every event for a Dependabot-authored PR, whoever triggered it.
+    # The actor is not checked: GitHub can attribute a person's push to
+    # dependabot[bot], and a person's own push must still reach the check step
+    # so it can turn auto-merge off. The check step alone decides eligibility.
+    if: >-
       inputs.dependabot
       && github.event_name == 'pull_request'
       && github.event.pull_request.user.login == 'dependabot[bot]'
-      && github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write # approve the PR
