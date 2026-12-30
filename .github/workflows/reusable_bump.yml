@@ -9,21 +9,108 @@ on:
         default: ""
         type: string        
 
+# The bump runs in three jobs so that no third-party code runs next to CI_TOKEN:
+#
+# - build: no secrets and no environment. Installs requirements-release.txt, runs semantic-release
+#   and the repository's PreCommitHook, and uploads the staged change as artifact bump-result.
+# - notes: environment release for the AWS role of the release notes model, but no CI_TOKEN.
+#   Runs only this repository's generate_release_notes.py (with boto3) and uploads the notes as
+#   artifact bump-notes.
+# - push: environment release, holds CI_TOKEN. Installs and runs nothing from the repository or
+#   from PyPI (only git and gh). Treats both artifacts as untrusted, validates them, then writes
+#   the changelog, commits, pushes bump/<version> and opens the release PR.
 jobs:
-  Bump:
+  build:
+    name: Build
     runs-on: ubuntu-latest
-    environment: release
     permissions:
-      id-token: write
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.ref_name }}
           fetch-depth: 0
-          token: ${{ secrets.CI_TOKEN }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Securely bootstrap pip 26.2.2
+        run: >-
+          python -m pip install
+          "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
+
+      - name: NextSemver
+        env:
+          # Pass inputs via env, not inline ${{ }}, to avoid template injection.
+          FORCE_VERSION_BUMP: ${{ inputs.force_version_bump }}
+        run: |
+          BUMP_ARGS=""
+          if [[ "$FORCE_VERSION_BUMP" != "" ]]; then
+            BUMP_ARGS="$BUMP_ARGS --$FORCE_VERSION_BUMP"
+          fi
+
+          # Install semantic-release from requirements file
+          python -m pip install -r requirements-release.txt
+          
+          # Run semantic-release to get the next version. Any change it makes to CHANGELOG.md is
+          # dropped: the push job prepends the release notes to the CHANGELOG.md checked out there.
+          # shellcheck disable=SC2086 # BUMP_ARGS is empty or one flag
+          NEXT_SEMVER=$(semantic-release -v --strict version --no-commit --no-push --no-tag $BUMP_ARGS)
+
+          echo "NEXT_SEMVER=$NEXT_SEMVER" >> "$GITHUB_ENV"
+
+      # A precommit hook into the GitHub Action workflow.
+      # If the action .github/actions/bump_precommit_hook exists in the repository
+      # that is using this workflow, then this will run the workflow defined in that file.
+      # That workflow must be defined to accept all of the inputs in the 'with' clause below.
+      - name: PreCommitHook
+        uses: ./.github/actions/bump_precommit_hook
+        if: ${{ hashFiles('./.github/actions/bump_precommit_hook/action.yml') != '' }}
+        with:
+          semver: ${{ env.NEXT_SEMVER }}
+
+      - name: SaveResult
+        run: |
+          # Everything staged above, except CHANGELOG.md, is what the push job commits.
+          out="$RUNNER_TEMP/bump-result"
+          mkdir -p "$out"
+          printf '%s\n' "$NEXT_SEMVER" > "$out/version"
+          git rev-parse HEAD > "$out/base"
+          git diff --cached --binary --no-color --no-ext-diff HEAD -- . ':(exclude)CHANGELOG.md' > "$out/change.patch"
+          git diff --cached --stat HEAD -- . ':(exclude)CHANGELOG.md'
+
+      - name: Upload result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bump-result
+          path: ${{ runner.temp }}/bump-result
+          if-no-files-found: error
+          retention-days: 1
+
+  notes:
+    name: Release notes
+    needs: build
+    runs-on: ubuntu-latest
+    # AWS_PGP_KEY_SECRET_ROLE is a release environment secret, and this keeps the OIDC token's
+    # subject (repo:<owner>/<repo>:environment:release) the same as before the split, which the
+    # role's trust policy may require. An environment secret reaches a job only when referenced:
+    # this job does not reference CI_TOKEN, so it does not get it.
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Checkout release notes script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,6 +119,30 @@ jobs:
           ref: mainline
           path: .dot-github
           sparse-checkout: .github/scripts/generate_release_notes.py
+          persist-credentials: false
+
+      - name: Download result
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bump-result
+          path: ${{ runner.temp }}/bump-result
+
+      - name: ReadVersion
+        run: |
+          # The build job ran third-party code; take only a checked version from it.
+          set -euo pipefail
+          fail() { echo "::error::Refusing the build job's result: $*"; exit 1; }
+          dir="$RUNNER_TEMP/bump-result"
+          for f in version base; do
+            [[ -f "$dir/$f" && ! -L "$dir/$f" ]] || fail "$f is missing or not a regular file"
+            (( $(stat -c %s "$dir/$f") <= 64 )) || fail "$f is too large"
+          done
+          version=$(<"$dir/version")
+          base=$(<"$dir/base")
+          [[ "$version" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]] || fail "version is not X.Y.Z"
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || fail "base is not a commit SHA"
+          [[ "$base" == "$(git rev-parse HEAD)" ]] || fail "the build job ran on another commit; run Release: Bump again"
+          echo "NEXT_SEMVER=$version" >> "$GITHUB_ENV"
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -46,40 +157,12 @@ jobs:
       - name: Install dependencies
         run: python -m pip install boto3
 
-      - name: ConfigureGit
-        run: |
-          git config --local user.email ${{secrets.EMAIL}}
-          git config --local user.name ${{secrets.USER}}
-
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.AWS_PGP_KEY_SECRET_ROLE }}
           aws-region: us-west-2
           mask-aws-account-id: true
-
-      - name: NextSemver
-        env:
-          # Pass inputs via env, not inline ${{ }}, to avoid template injection.
-          FORCE_VERSION_BUMP: ${{ inputs.force_version_bump }}
-        run: |
-          BUMP_ARGS=""
-          if [[ "$FORCE_VERSION_BUMP" != "" ]]; then
-            BUMP_ARGS="$BUMP_ARGS --$FORCE_VERSION_BUMP"
-          fi
-
-          # Backup actual changelog to preserve its contents
-          touch CHANGELOG.md
-          cp CHANGELOG.md CHANGELOG.bak.md
-
-          # Install semantic-release from requirements file
-          python -m pip install -r requirements-release.txt
-          
-          # Run semantic-release to generate new changelog
-          NEXT_SEMVER=$(semantic-release -v --strict version --no-commit --no-push --no-tag $BUMP_ARGS)
-
-          echo "NEXT_SEMVER=$NEXT_SEMVER" >> $GITHUB_ENV
-          git checkout -b bump/$NEXT_SEMVER
 
       - name: GenerateChangeLog
         env:
@@ -90,36 +173,116 @@ jobs:
           PREV_TAG=$(git describe --tags --abbrev=0)
           NOTES=$(python .dot-github/.github/scripts/generate_release_notes.py "$NEXT_SEMVER" --since "$PREV_TAG" --repo "$REPO_NAME")
 
-          # Prepend new release notes to the original changelog
-          echo "$NOTES" > NEW_LOG.md
-          cat NEW_LOG.md CHANGELOG.bak.md > CHANGELOG.md
-          rm NEW_LOG.md
+          # Save for the changelog and PR body. The notes are model output steered by commit and
+          # PR text, so they go to a file, not $GITHUB_ENV: no line in them can set environment
+          # variables for a later step, and the push job reads them only as data.
+          mkdir -p "$RUNNER_TEMP/bump-notes"
+          echo "$NOTES" > "$RUNNER_TEMP/bump-notes/notes.md"
 
-          git add CHANGELOG.md
-
-          # Save for PR body. The notes are model output steered by commit and PR text, so use a
-          # random delimiter: a fixed one could be ended early by a matching line in the notes,
-          # letting them set other env vars for the later steps that hold CI_TOKEN.
-          delim="ghadelimiter_$(openssl rand -hex 16)"
-          {
-            echo "RELEASE_NOTES<<$delim"
-            echo "$NOTES"
-            echo "$delim"
-          } >> "$GITHUB_ENV"
-
-      # A precommit hook into the GitHub Action workflow.
-      # If the action .github/actions/bump_precommit_hook exists in the repository
-      # that is using this workflow, then this will run the workflow defined in that file.
-      # That workflow must be defined to accept all of the inputs in the 'with' clause below.
-      - name: PreCommitHook
-        uses: ./.github/actions/bump_precommit_hook
-        if: ${{ hashFiles('./.github/actions/bump_precommit_hook/action.yml') != '' }}
+      - name: Upload notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          semver: ${{ env.NEXT_SEMVER }}
+          name: bump-notes
+          path: ${{ runner.temp }}/bump-notes
+          if-no-files-found: error
+          retention-days: 1
+
+  push:
+    name: Push
+    needs: [build, notes]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      pull-requests: write
+    # Every git command in the run steps below uses core.hooksPath=/dev/null (and commit uses
+    # --no-verify), so no hook can run next to CI_TOKEN.
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download result
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bump-result
+          path: ${{ runner.temp }}/bump-result
+
+      - name: Download notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bump-notes
+          path: ${{ runner.temp }}/bump-notes
+
+      - name: ValidateResult
+        env:
+          # Pass context via env, not inline ${{ }}, to avoid template injection.
+          BASE_REF: ${{ github.ref_name }}
+        run: |
+          # The build and notes jobs ran third-party code, so their results are untrusted. Refuse
+          # them unless they hold exactly the expected files, the version is X.Y.Z, the build ran
+          # on the commit checked out here, and the change applies cleanly and touches nothing
+          # under .github/ and not CHANGELOG.md (this job writes that).
+          set -euo pipefail
+          fail() { echo "::error::Refusing the build job's result: $*"; exit 1; }
+          dir="$RUNNER_TEMP/bump-result"
+          notes="$RUNNER_TEMP/bump-notes"
+          for f in "$dir/version" "$dir/base" "$dir/change.patch" "$notes/notes.md"; do
+            [[ -f "$f" && ! -L "$f" ]] || fail "${f#"$RUNNER_TEMP"/} is missing or not a regular file"
+          done
+          extra=$(find "$dir" -mindepth 1 ! -name version ! -name base ! -name change.patch -print -quit)
+          [[ -z "$extra" ]] || fail "unexpected file ${extra#"$RUNNER_TEMP"/}"
+          extra=$(find "$notes" -mindepth 1 ! -name notes.md -print -quit)
+          [[ -z "$extra" ]] || fail "unexpected file ${extra#"$RUNNER_TEMP"/}"
+          (( $(stat -c %s "$dir/version") <= 64 )) || fail "version is too large"
+          (( $(stat -c %s "$dir/base") <= 64 )) || fail "base is too large"
+          (( $(stat -c %s "$dir/change.patch") <= 10485760 )) || fail "change.patch is over 10 MiB"
+          # gh pr create rejects a body over 65,536 characters; fail here, before anything is pushed.
+          (( $(stat -c %s "$notes/notes.md") <= 65536 )) || fail "notes.md is over 64 KiB"
+
+          version=$(<"$dir/version")
+          base=$(<"$dir/base")
+          [[ "$version" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]] || fail "version is not X.Y.Z"
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || fail "base is not a commit SHA"
+          head=$(git -c core.hooksPath=/dev/null rev-parse HEAD)
+          [[ "$base" == "$head" ]] || fail "it was built from $base, but $BASE_REF is now $head; run Release: Bump again"
+
+          # The patch is empty when the repository has no PreCommitHook.
+          if [[ -s "$dir/change.patch" ]]; then
+            git -c core.hooksPath=/dev/null apply --index "$dir/change.patch" || fail "change.patch does not apply to $head"
+          fi
+          while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+            mode=$(cut -d ' ' -f 2 <<< "$meta")
+            [[ "$mode" != 120000 && "$mode" != 160000 ]] || fail "$path would be a symlink or submodule"
+            lower=${path,,}
+            [[ "$lower" != .github && "$lower" != .github/* ]] || fail "it changes $path"
+            [[ "$lower" != changelog.md ]] || fail "it changes $path"
+          done < <(git -c core.hooksPath=/dev/null diff --cached --raw -z --no-renames HEAD)
+          git -c core.hooksPath=/dev/null diff --cached --stat HEAD
+
+          echo "NEXT_SEMVER=$version" >> "$GITHUB_ENV"
+
+      - name: ConfigureGit
+        env:
+          GIT_USER_EMAIL: ${{ secrets.EMAIL }}
+          GIT_USER_NAME: ${{ secrets.USER }}
+        run: |
+          git -c core.hooksPath=/dev/null config --local user.email "$GIT_USER_EMAIL"
+          git -c core.hooksPath=/dev/null config --local user.name "$GIT_USER_NAME"
 
       - name: Commit
         run: |
-          git commit -sm "chore(release): $NEXT_SEMVER"
+          # Prepend new release notes to the original changelog
+          touch CHANGELOG.md
+          cat "$RUNNER_TEMP/bump-notes/notes.md" CHANGELOG.md > "$RUNNER_TEMP/CHANGELOG.new.md"
+          cat "$RUNNER_TEMP/CHANGELOG.new.md" > CHANGELOG.md
+          git -c core.hooksPath=/dev/null add CHANGELOG.md
+
+          git -c core.hooksPath=/dev/null checkout -b "bump/$NEXT_SEMVER"
+          git -c core.hooksPath=/dev/null commit --no-verify -sm "chore(release): $NEXT_SEMVER"
 
       - name: PushPR
         env:
@@ -127,6 +290,11 @@ jobs:
           # Pass context via env, not inline ${{ }}, to avoid template injection.
           BASE_REF: ${{ github.ref_name }}
         run: |
+          # Checkout did not keep a credential, so pass CI_TOKEN to this one push only. It goes
+          # through git's environment config, not the command line.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+
           # bump/$NEXT_SEMVER is recreated from $BASE_REF on every run, so a leftover branch
           # from an earlier bump of this same version -- a release PR closed unmerged, then
           # re-run after $BASE_REF moved on -- has diverged, and a plain push is rejected
@@ -135,7 +303,14 @@ jobs:
           # remote moved after Checkout fetched it, which fetch-depth: 0 above guarantees a
           # remote-tracking ref for. Deleting the remote branch instead would close any open
           # release PR for it.
-          git push --force-with-lease -u origin "bump/$NEXT_SEMVER"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git -c core.hooksPath=/dev/null push --force-with-lease -u origin "bump/$NEXT_SEMVER"
+
+          # The notes file keeps the trailing newline echo gave it; the PR body never had one.
+          RELEASE_NOTES=$(<"$RUNNER_TEMP/bump-notes/notes.md")
+          printf '%s' "$RELEASE_NOTES" > "$RUNNER_TEMP/pr-body.md"
 
           # A closed PR for this head does not block opening a new one, but an open one does,
           # and the push above has already updated it.
@@ -144,5 +319,5 @@ jobs:
           if [[ -n "$EXISTING_PR" ]]; then
             echo "bump/$NEXT_SEMVER already has open PR #$EXISTING_PR; the push above updated it."
           else
-            gh pr create --base "$BASE_REF" --title "chore(release): $NEXT_SEMVER" --body "$RELEASE_NOTES"
+            gh pr create --base "$BASE_REF" --title "chore(release): $NEXT_SEMVER" --body-file "$RUNNER_TEMP/pr-body.md"
           fi
