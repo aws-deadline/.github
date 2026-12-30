@@ -13,8 +13,9 @@ on:
 #
 # - build: no secrets and no environment. Installs requirements-release.txt, runs semantic-release
 #   and the repository's PreCommitHook, and uploads the staged change as artifact bump-result.
-# - notes: AWS credentials for the release notes model, no CI_TOKEN. Runs only this repository's
-#   generate_release_notes.py (with boto3) and uploads the notes as artifact bump-notes.
+# - notes: environment release for the AWS role of the release notes model, but no CI_TOKEN.
+#   Runs only this repository's generate_release_notes.py (with boto3) and uploads the notes as
+#   artifact bump-notes.
 # - push: environment release, holds CI_TOKEN. Installs and runs nothing from the repository or
 #   from PyPI (only git and gh). Treats both artifacts as untrusted, validates them, then writes
 #   the changelog, commits, pushes bump/<version> and opens the release PR.
@@ -94,6 +95,11 @@ jobs:
     name: Release notes
     needs: build
     runs-on: ubuntu-latest
+    # AWS_PGP_KEY_SECRET_ROLE is a release environment secret, and this keeps the OIDC token's
+    # subject (repo:<owner>/<repo>:environment:release) the same as before the split, which the
+    # role's trust policy may require. An environment secret reaches a job only when referenced:
+    # this job does not reference CI_TOKEN, so it does not get it.
+    environment: release
     permissions:
       id-token: write
       contents: read
@@ -125,11 +131,17 @@ jobs:
         run: |
           # The build job ran third-party code; take only a checked version from it.
           set -euo pipefail
+          fail() { echo "::error::Refusing the build job's result: $*"; exit 1; }
           dir="$RUNNER_TEMP/bump-result"
+          for f in version base; do
+            [[ -f "$dir/$f" && ! -L "$dir/$f" ]] || fail "$f is missing or not a regular file"
+            (( $(stat -c %s "$dir/$f") <= 64 )) || fail "$f is too large"
+          done
           version=$(<"$dir/version")
           base=$(<"$dir/base")
-          [[ "$version" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]] || { echo "::error::version is not X.Y.Z"; exit 1; }
-          [[ "$base" == "$(git rev-parse HEAD)" ]] || { echo "::error::the build job ran on another commit; run Release: Bump again"; exit 1; }
+          [[ "$version" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]] || fail "version is not X.Y.Z"
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || fail "base is not a commit SHA"
+          [[ "$base" == "$(git rev-parse HEAD)" ]] || fail "the build job ran on another commit; run Release: Bump again"
           echo "NEXT_SEMVER=$version" >> "$GITHUB_ENV"
 
       - name: Set up Python
@@ -183,6 +195,8 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    # Every git command in the run steps below uses core.hooksPath=/dev/null (and commit uses
+    # --no-verify), so no hook can run next to CI_TOKEN.
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -226,27 +240,28 @@ jobs:
           (( $(stat -c %s "$dir/version") <= 64 )) || fail "version is too large"
           (( $(stat -c %s "$dir/base") <= 64 )) || fail "base is too large"
           (( $(stat -c %s "$dir/change.patch") <= 10485760 )) || fail "change.patch is over 10 MiB"
-          (( $(stat -c %s "$notes/notes.md") <= 1048576 )) || fail "notes.md is over 1 MiB"
+          # gh pr create rejects a body over 65,536 characters; fail here, before anything is pushed.
+          (( $(stat -c %s "$notes/notes.md") <= 65536 )) || fail "notes.md is over 64 KiB"
 
           version=$(<"$dir/version")
           base=$(<"$dir/base")
           [[ "$version" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]] || fail "version is not X.Y.Z"
           [[ "$base" =~ ^[0-9a-f]{40}$ ]] || fail "base is not a commit SHA"
-          head=$(git rev-parse HEAD)
+          head=$(git -c core.hooksPath=/dev/null rev-parse HEAD)
           [[ "$base" == "$head" ]] || fail "it was built from $base, but $BASE_REF is now $head; run Release: Bump again"
 
           # The patch is empty when the repository has no PreCommitHook.
           if [[ -s "$dir/change.patch" ]]; then
-            git apply --index "$dir/change.patch" || fail "change.patch does not apply to $head"
+            git -c core.hooksPath=/dev/null apply --index "$dir/change.patch" || fail "change.patch does not apply to $head"
           fi
           while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
             mode=$(cut -d ' ' -f 2 <<< "$meta")
             [[ "$mode" != 120000 && "$mode" != 160000 ]] || fail "$path would be a symlink or submodule"
             lower=${path,,}
             [[ "$lower" != .github && "$lower" != .github/* ]] || fail "it changes $path"
-            [[ "$path" != CHANGELOG.md ]] || fail "it changes CHANGELOG.md"
-          done < <(git diff --cached --raw -z --no-renames HEAD)
-          git diff --cached --stat HEAD
+            [[ "$lower" != changelog.md ]] || fail "it changes $path"
+          done < <(git -c core.hooksPath=/dev/null diff --cached --raw -z --no-renames HEAD)
+          git -c core.hooksPath=/dev/null diff --cached --stat HEAD
 
           echo "NEXT_SEMVER=$version" >> "$GITHUB_ENV"
 
@@ -255,8 +270,8 @@ jobs:
           GIT_USER_EMAIL: ${{ secrets.EMAIL }}
           GIT_USER_NAME: ${{ secrets.USER }}
         run: |
-          git config --local user.email "$GIT_USER_EMAIL"
-          git config --local user.name "$GIT_USER_NAME"
+          git -c core.hooksPath=/dev/null config --local user.email "$GIT_USER_EMAIL"
+          git -c core.hooksPath=/dev/null config --local user.name "$GIT_USER_NAME"
 
       - name: Commit
         run: |
@@ -264,10 +279,10 @@ jobs:
           touch CHANGELOG.md
           cat "$RUNNER_TEMP/bump-notes/notes.md" CHANGELOG.md > "$RUNNER_TEMP/CHANGELOG.new.md"
           cat "$RUNNER_TEMP/CHANGELOG.new.md" > CHANGELOG.md
-          git add CHANGELOG.md
+          git -c core.hooksPath=/dev/null add CHANGELOG.md
 
-          git checkout -b "bump/$NEXT_SEMVER"
-          git commit -sm "chore(release): $NEXT_SEMVER"
+          git -c core.hooksPath=/dev/null checkout -b "bump/$NEXT_SEMVER"
+          git -c core.hooksPath=/dev/null commit --no-verify -sm "chore(release): $NEXT_SEMVER"
 
       - name: PushPR
         env:
@@ -291,7 +306,7 @@ jobs:
           GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
-            git push --force-with-lease -u origin "bump/$NEXT_SEMVER"
+            git -c core.hooksPath=/dev/null push --force-with-lease -u origin "bump/$NEXT_SEMVER"
 
           # The notes file keeps the trailing newline echo gave it; the PR body never had one.
           RELEASE_NOTES=$(<"$RUNNER_TEMP/bump-notes/notes.md")
